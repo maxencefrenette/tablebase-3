@@ -1,0 +1,93 @@
+use shakmaty::{CastlingMode, Chess, Color::*, Position, Role::*, Setup, Square, fen::Fen};
+use tablebase_3::{Tablebase, Wdl::*};
+
+#[test]
+fn round_trip() {
+    let path = std::env::temp_dir().join(format!("tb3-{}.wdl", std::process::id()));
+    Tablebase::generate().save(&path).unwrap();
+    let tb = Tablebase::load(&path).unwrap();
+    std::fs::write(&path, b"bad").unwrap();
+    assert!(Tablebase::load(&path).is_err());
+    std::fs::remove_file(path).unwrap();
+
+    for (fen, result) in [
+        ("k7/1Q6/2K5/8/8/8/8/8 b - - 0 1", Loss),
+        ("k7/2Q5/2K5/8/8/8/8/8 b - - 0 1", Draw),
+        ("k7/1R6/8/8/8/8/8/7K b - - 0 1", Draw),
+        ("7k/P7/8/8/8/8/8/7K w - - 0 1", Win),
+        ("7k/8/8/8/8/8/p7/7K b - - 0 1", Win),
+        ("k7/P7/K7/8/8/8/8/8 w - - 0 1", Draw),
+        ("k7/8/8/8/8/8/8/7K w - - 0 1", Draw),
+    ] {
+        let pos = fen
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        assert_eq!(tb.probe(&pos), Ok(result), "{fen}");
+    }
+    assert!(tb.probe(&Chess::default()).is_err());
+}
+
+#[test]
+#[ignore = "full board census, run with cargo test --release -- --include-ignored"]
+fn exhaustive() {
+    let tb = Tablebase::generate();
+    for role in [Pawn, Knight, Bishop, Rook, Queen] {
+        for owner in [White, Black] {
+            let mut wins = 0;
+            for extra in Square::ALL {
+                for wk in Square::ALL {
+                    for bk in Square::ALL {
+                        if wk == bk || extra == wk || extra == bk {
+                            continue;
+                        }
+                        let mut setup = Setup::empty();
+                        setup.board.set_piece_at(wk, King.of(White));
+                        setup.board.set_piece_at(bk, King.of(Black));
+                        setup.board.set_piece_at(extra, role.of(owner));
+                        for turn in [White, Black] {
+                            setup.turn = turn;
+                            let Ok(pos) = setup.clone().position::<Chess>(CastlingMode::Standard)
+                            else {
+                                continue;
+                            };
+                            let actual = tb.probe(&pos).unwrap();
+                            let moves = pos.legal_moves();
+                            let mut best = if moves.is_empty() && !pos.is_check() {
+                                Draw
+                            } else {
+                                Loss
+                            };
+                            for m in moves {
+                                let mut child = pos.clone();
+                                child.play_unchecked(m);
+                                match tb.probe(&child).unwrap() {
+                                    Loss => {
+                                        best = Win;
+                                        break;
+                                    }
+                                    Draw => best = Draw,
+                                    Win => (),
+                                }
+                            }
+                            assert_eq!(actual, best, "{pos:?}");
+                            if actual != Draw {
+                                assert_eq!(actual == Win, turn == owner);
+                                wins += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            println!("{owner:?} {role:?}: {wins}");
+            match role {
+                Pawn => assert_eq!(wins, 222_564),
+                Knight | Bishop => assert_eq!(wins, 0),
+                Rook => assert_eq!(wins, 376_868),
+                Queen => assert_eq!(wins, 345_404),
+                King => unreachable!(),
+            }
+        }
+    }
+}
