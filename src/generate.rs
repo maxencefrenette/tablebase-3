@@ -32,6 +32,7 @@ impl Tablebase {
     pub fn generate() -> Self {
         let mut tb = Self {
             bits: vec![0; BYTES],
+            four: Default::default(),
         };
         let mut parents = vec![Vec::<u32>::new(); BYTES * 8];
         let mut remaining = vec![0u8; BYTES * 8];

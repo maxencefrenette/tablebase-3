@@ -1,4 +1,4 @@
-//! Two- and three-man chess tablebases without castling or move counters.
+//! Two- through four-man chess tablebases without castling or move counters.
 use shakmaty::{
     Chess,
     Color::{Black, White},
@@ -8,6 +8,7 @@ use shakmaty::{
 };
 use std::{fs, io, path::Path};
 
+mod four;
 mod generate;
 
 /// Outcome for the side to move under perfect play.
@@ -18,30 +19,43 @@ pub enum Wdl {
     Loss,
 }
 
+const FOUR: &[u8] = b"TB4WDL01";
 const MAGIC: &[u8] = b"TB3WDL01";
 const BLOCK: usize = 64 * 64 * 2;
 const BYTES: usize = (10 + 10 + 24) * BLOCK / 8;
 
-/// A set bit means the side with the extra piece can force mate.
+/// Packed WDL tables for up to three or four pieces.
 pub struct Tablebase {
     bits: Vec<u8>,
+    four: four::Four,
 }
 
 impl Tablebase {
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        fs::write(path, [MAGIC, &self.bits].concat())
+        let mut data = [MAGIC, &self.bits].concat();
+        self.four.write(&mut data);
+        if data.len() > MAGIC.len() + BYTES {
+            data[..MAGIC.len()].copy_from_slice(FOUR);
+        }
+        fs::write(path, data)
     }
 
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = fs::read(path)?;
-        if file.len() != MAGIC.len() + BYTES || !file.starts_with(MAGIC) {
+        let end = MAGIC.len() + BYTES;
+        let four = if file.starts_with(FOUR) && file.len() >= end {
+            four::Four::load(&file[end..])?
+        } else if file.starts_with(MAGIC) && file.len() == end {
+            four::Four::default()
+        } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid tablebase size or version",
             ));
-        }
+        };
         Ok(Self {
-            bits: file[MAGIC.len()..].to_vec(),
+            four,
+            bits: file[MAGIC.len()..end].to_vec(),
         })
     }
 
@@ -53,8 +67,10 @@ impl Tablebase {
         if pos.castles().any() {
             return Err("castling rights are unsupported");
         }
-        if pos.board().occupied().count() > 3 {
-            return Err("expected at most three pieces including kings");
+        match pos.board().occupied().count() {
+            4 => return self.probe_four(pos),
+            5.. => return Err("expected at most four pieces including kings"),
+            _ => (),
         }
         Ok(match index(pos) {
             Some(i) if self.won(i) => {

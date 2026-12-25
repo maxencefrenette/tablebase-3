@@ -91,3 +91,36 @@ fn exhaustive() {
         }
     }
 }
+
+#[test]
+#[ignore = "generates all four-man tables, run in release mode"]
+fn four_man_round_trip() {
+    let path = std::env::temp_dir().join(format!("tb4-{}.wdl", std::process::id()));
+    Tablebase::generate_four().save(&path).unwrap();
+    let tb = Tablebase::load(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+
+    for (fen, expected) in [
+        // Minor-piece mates and bishop square colors.
+        ("7k/8/8/8/8/8/8/KBN5 w - - 0 1", Win),
+        ("7k/8/8/8/8/8/8/KNN5 w - - 0 1", Draw),
+        ("7k/8/8/8/8/8/8/KBB5 w - - 0 1", Win),
+        ("7k/8/8/8/8/8/8/KB1B4 w - - 0 1", Draw),
+        // Promotion race and color reversal.
+        ("7k/P7/8/8/8/8/6p1/K7 w - - 0 1", Win),
+        ("k7/6P1/8/8/8/8/p7/7K b - - 0 1", Win),
+        // The same placement changes from loss to win with en passant.
+        ("8/8/8/8/2pP4/8/8/K5k1 b - - 0 1", Loss),
+        ("8/8/8/8/2pP4/8/8/K5k1 b - d3 0 1", Win),
+        ("8/8/8/8/Pp6/8/8/K3k3 b - a3 0 1", Draw),
+        // Smaller tables remain available in the combined file.
+        ("7k/P7/8/8/8/8/8/7K w - - 0 1", Win),
+    ] {
+        let pos = fen
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        assert_eq!(tb.probe(&pos), Ok(expected), "{fen}");
+    }
+}
