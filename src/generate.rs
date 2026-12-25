@@ -41,7 +41,7 @@ pub fn generate() -> Tablebase {
     let mut remaining = vec![0u8; BYTES * 8];
     let mut queue = VecDeque::new();
 
-    for role in [Queen, Rook, Pawn] {
+    for role in [Queen, Rook] {
         positions(role, |i, pos| {
             debug_assert_eq!(index(pos.board(), pos.turn()), Some(i));
             let moves = pos.legal_moves();

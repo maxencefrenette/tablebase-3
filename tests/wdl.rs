@@ -5,6 +5,7 @@ use tablebase_3::{Tablebase, Wdl::*};
 fn round_trip() {
     let path = std::env::temp_dir().join(format!("tb3-{}.wdl", std::process::id()));
     tablebase_3::generate().save(&path).unwrap();
+    assert_eq!(path.metadata().unwrap().len(), 8 + 20 * 1024);
     let tb = Tablebase::load(&path).unwrap();
     std::fs::write(&path, b"bad").unwrap();
     assert!(Tablebase::load(&path).is_err());
@@ -17,6 +18,14 @@ fn round_trip() {
         ("7k/P7/8/8/8/8/8/7K w - - 0 1", Win),
         ("7k/8/8/8/8/8/p7/7K b - - 0 1", Win),
         ("k7/P7/K7/8/8/8/8/8 w - - 0 1", Draw),
+        // Direct opposition, then the same geometry two ranks higher.
+        ("8/8/4k3/8/4K3/4P3/8/8 w - - 0 1", Draw),
+        ("8/8/4k3/8/4K3/4P3/8/8 b - - 0 1", Loss),
+        ("4k3/8/4K3/4P3/8/8/8/8 w - - 0 1", Win),
+        // Trapped king and stalemate exceptions.
+        ("K1k5/P7/8/8/8/8/8/8 w - - 0 1", Draw),
+        ("k7/8/1PK5/8/8/8/8/8 w - - 0 1", Draw),
+        ("2k5/8/KP6/8/8/8/8/8 w - - 0 1", Win),
         ("k7/8/8/8/8/8/8/7K w - - 0 1", Draw),
     ] {
         let pos = fen

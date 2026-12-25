@@ -40,6 +40,19 @@ pub extern "C" fn tb3_probe(
     turn: i32,
     ep: i32,
 ) -> i32 {
+    let turn = if turn == 0 { White } else { Black };
+    // Stockfish only enables this backend after loading the WDL file.
+    // KPvK itself is independent of the file, so avoid the reader lock.
+    if pawn != 0
+        && (knight | bishop | rook | queen) == 0
+        && (white | black) == (king | pawn)
+        && (white & black) | (king & pawn) == 0
+        && ep == 64
+        && let Some(wdl) =
+            tablebase_probe::probe_kpk(Bitboard(white), Bitboard(black), Bitboard(pawn), turn)
+    {
+        return score(wdl);
+    }
     let roles = ByRole {
         pawn,
         knight,
@@ -53,7 +66,7 @@ pub extern "C" fn tb3_probe(
     let Ok(board) = Board::try_from_bitboards(roles, colors) else {
         return 3;
     };
-    let turn = if turn == 0 { White } else { Black };
+
     let guard = TABLE.read().unwrap();
     let Some(tb) = guard.as_ref() else { return 3 };
     let result = if ep == 64 {
@@ -71,10 +84,13 @@ pub extern "C" fn tb3_probe(
     } else {
         return 3;
     };
-    match result {
-        Ok(Wdl::Win) => 2,
-        Ok(Wdl::Draw) => 0,
-        Ok(Wdl::Loss) => -2,
-        Err(_) => 3,
+    result.map_or(3, score)
+}
+
+fn score(wdl: Wdl) -> i32 {
+    match wdl {
+        Wdl::Win => 2,
+        Wdl::Draw => 0,
+        Wdl::Loss => -2,
     }
 }
