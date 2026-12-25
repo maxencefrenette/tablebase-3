@@ -373,6 +373,25 @@ impl Graph {
 }
 
 impl Tablebase {
+    /// One representative of each supported material class, including implicit draws.
+    pub fn material_classes(&self) -> Vec<Vec<shakmaty::Piece>> {
+        let kings = [King.of(White), King.of(Black)];
+        let mut classes = vec![kings.to_vec()];
+        for role in ROLES {
+            classes.push(vec![kings[0], kings[1], role.of(White)]);
+        }
+        for layout in LAYOUTS.iter().take(self.four.0.len()) {
+            let m = layout.material;
+            classes.push(vec![
+                kings[0],
+                kings[1],
+                m.first.of(White),
+                m.second.of(if m.split { Black } else { White }),
+            ]);
+        }
+        classes
+    }
+
     /// Generate all WDL tables through four pieces, including promotions.
     pub fn generate_four() -> Self {
         let mut tb = Self::generate();

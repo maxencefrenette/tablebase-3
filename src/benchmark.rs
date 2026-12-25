@@ -1,0 +1,152 @@
+use fastrand::Rng;
+use shakmaty::{
+    CastlingMode, Chess,
+    Color::{Black, White},
+    Piece,
+    Role::{self, King},
+    Setup, Square,
+};
+use std::{
+    error::Error,
+    hint::black_box,
+    time::{Duration, Instant},
+};
+use tablebase_3::Tablebase;
+
+const HELP: &str = "usage: tablebase-3 benchmark [--table KQvKR] [--probes N]
+Samples legal positions uniformly by material class, or just the chosen table.
+Defaults to 1,000,000 probes. Loading and position generation are excluded.";
+
+fn material(name: &str) -> Result<Vec<Piece>, &'static str> {
+    let invalid = "expected a table like KQvKR, KBNvK or KPvK (up to four pieces)";
+    let name = name.to_ascii_uppercase();
+    let (white, black) = name.split_once('V').ok_or(invalid)?;
+    if name.len() > 5 {
+        return Err(invalid);
+    }
+    let mut pieces = Vec::new();
+    for (side, color) in [(white, White), (black, Black)] {
+        pieces.push(King.of(color));
+        for c in side.strip_prefix('K').ok_or(invalid)?.chars() {
+            let role = Role::from_char(c).filter(|&r| r != King).ok_or(invalid)?;
+            pieces.push(role.of(color));
+        }
+    }
+    Ok(pieces)
+}
+
+fn sample(rng: &mut Rng, pieces: &[Piece]) -> Chess {
+    'retry: loop {
+        let mut setup = Setup::empty();
+        setup.turn = if rng.bool() { White } else { Black };
+        for &piece in pieces {
+            let square = Square::new(rng.u32(0..64));
+            if setup.board.occupied().contains(square) {
+                continue 'retry;
+            }
+            setup.board.set_piece_at(square, piece);
+        }
+        if let Ok(pos) = setup.position(CastlingMode::Standard) {
+            return pos;
+        }
+    }
+}
+
+pub fn run(
+    args: &[String],
+    load: impl FnOnce() -> std::io::Result<Tablebase>,
+) -> Result<(), Box<dyn Error>> {
+    let mut table = None;
+    let mut count = 1_000_000usize;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "--table" => table = Some(args.next().ok_or(HELP)?.as_str()),
+            "--probes" => count = args.next().ok_or(HELP)?.parse()?,
+            _ => return Err(HELP.into()),
+        }
+    }
+    if count == 0 {
+        return Err("--probes must be positive".into());
+    }
+    let filter = table.map(material).transpose()?;
+    let tb = load()?;
+    let mut classes = tb.material_classes();
+    if let Some(pieces) = filter {
+        if !classes.iter().any(|class| class.len() == pieces.len()) {
+            return Err("four-man tablebase not loaded".into());
+        }
+        classes = vec![pieces];
+    }
+
+    // Repeatable input stream, bounded memory even for long runs.
+    let mut rng = Rng::with_seed(42);
+    let mut batch = Vec::with_capacity(16384);
+    let mut elapsed = Duration::ZERO;
+    let mut remaining = count;
+    while remaining > 0 {
+        batch.clear();
+        for _ in 0..remaining.min(batch.capacity()) {
+            let pieces = &classes[rng.usize(..classes.len())];
+            batch.push(sample(&mut rng, pieces));
+        }
+        remaining -= batch.len();
+        let start = Instant::now();
+        for pos in &batch {
+            black_box(tb.probe(pos)?);
+        }
+        elapsed += start.elapsed();
+    }
+    let seconds = elapsed.as_secs_f64();
+    println!(
+        "{} | {count} probes | {:.3} ms | {:.1} ns/probe | {:.2} M probes/s",
+        table.unwrap_or("all tables"),
+        seconds * 1e3,
+        seconds * 1e9 / count as f64,
+        count as f64 / seconds / 1e6
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shakmaty::{Position, Role::*};
+
+    #[test]
+    fn table_filter() {
+        assert_eq!(
+            material("kqVkr").unwrap(),
+            [
+                King.of(White),
+                Queen.of(White),
+                King.of(Black),
+                Rook.of(Black)
+            ]
+        );
+        for invalid in ["", "Kv", "QvK", "KKvK", "KXvK", "KQvKRP", "KvKvK"] {
+            assert!(material(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn random_positions_keep_material() {
+        let mut rng = Rng::with_seed(42);
+        for table in ["KvK", "KvKP", "KNNvK", "KPvKP", "KQvKR"] {
+            let pieces = material(table).unwrap();
+            for _ in 0..100 {
+                let pos = sample(&mut rng, &pieces);
+                let mut expected = pieces.clone();
+                for sq in pos.board().occupied() {
+                    let piece = pos.board().piece_at(sq).unwrap();
+                    expected.swap_remove(expected.iter().position(|&p| p == piece).unwrap());
+                }
+                assert!(expected.is_empty());
+            }
+        }
+    }
+}

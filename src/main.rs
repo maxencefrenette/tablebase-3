@@ -1,3 +1,5 @@
+mod benchmark;
+
 use shakmaty::{CastlingMode, Chess, fen::Fen};
 use std::{env, error::Error, fs, path::Path};
 use tablebase_3::Tablebase;
@@ -5,11 +7,18 @@ use tablebase_3::Tablebase;
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
     let path = dir.join("4man.wdl");
+    let load = || {
+        Tablebase::load(if path.exists() {
+            path.clone()
+        } else {
+            dir.join("3man.wdl")
+        })
+    };
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [cmd] if cmd == "generate" => {
             let tb = Tablebase::generate_four();
-            fs::create_dir_all(dir)?;
+            fs::create_dir_all(&dir)?;
             tb.save(&path)?;
             println!(
                 "Wrote {} bytes to {}",
@@ -22,14 +31,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .join(" ")
                 .parse::<Fen>()?
                 .into_position(CastlingMode::Standard)?;
-            let path = if path.exists() {
-                path
-            } else {
-                dir.join("3man.wdl")
-            };
-            println!("{:?}", Tablebase::load(path)?.probe(&pos)?);
+            println!("{:?}", load()?.probe(&pos)?);
         }
-        _ => return Err("usage: tablebase-3 generate | probe <FEN>".into()),
+        [cmd, rest @ ..] if cmd == "benchmark" => benchmark::run(rest, load)?,
+        _ => return Err(
+            "usage: tablebase-3 generate | probe <FEN> | benchmark [--table KQvKR] [--probes N]"
+                .into(),
+        ),
     }
     Ok(())
 }
