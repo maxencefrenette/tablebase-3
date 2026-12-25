@@ -132,6 +132,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stockfish-ffi"
+version = "0.1.0"
+dependencies = [
+ "shakmaty",
+ "tablebase-probe",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -147,6 +155,14 @@ name = "tablebase-3"
 version = "0.1.0"
 dependencies = [
  "fastrand",
+ "shakmaty",
+ "tablebase-probe",
+]
+
+[[package]]
+name = "tablebase-probe"
+version = "0.1.0"
+dependencies = [
  "shakmaty",
 ]
 

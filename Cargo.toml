@@ -1,8 +1,21 @@
+[workspace]
+members = ["crates/probe", "crates/stockfish-ffi"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+shakmaty = "0.31.0"
+tablebase-probe = { path = "crates/probe" }
+
 [package]
 name = "tablebase-3"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
 fastrand = "2.5.0"
-shakmaty = "0.31.0"
+shakmaty.workspace = true
+tablebase-probe.workspace = true

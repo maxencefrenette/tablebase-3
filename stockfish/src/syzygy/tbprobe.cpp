@@ -64,6 +64,12 @@ namespace Stockfish {
 
 namespace {
 
+extern "C" int tb3_load(const char* path);
+extern "C" int tb3_probe(Bitboard white, Bitboard black, Bitboard pawns, Bitboard knights,
+                         Bitboard bishops, Bitboard rooks, Bitboard queens, Bitboard kings,
+                         int turn, int ep);
+bool useTb3 = false;
+
 constexpr int TBPIECES = 7;  // Max number of supported pieces
 constexpr int MAX_DTZ =
   1 << 18;  // Max DTZ supported times 2, large enough to deal with the syzygy TB limit.
@@ -1340,9 +1346,21 @@ WDLScore search(Position& pos, ProbeState* result) {
 // safe, nor it needs to be.
 void Tablebases::init(const std::string& paths) {
 
+    // ucinewgame calls init again. Keep the immutable Rust tables resident.
+    if (useTb3 && paths == TBFile::Paths)
+        return;
+
     TBTables.clear();
     MaxCardinality = 0;
     TBFile::Paths  = paths;
+    useTb3         = paths.rfind("tb3:", 0) == 0;
+    if (useTb3)
+    {
+        MaxCardinality = tb3_load(paths.c_str() + 4);
+        useTb3         = MaxCardinality > 0;
+        sync_cout << "info string tb3 cardinality " << MaxCardinality << sync_endl;
+        return;
+    }
 
     if (paths.empty())
         return;
@@ -1498,6 +1516,16 @@ void Tablebases::init(const std::string& paths) {
 WDLScore Tablebases::probe_wdl(Position& pos, ProbeState* result) {
 
     *result = OK;
+    if (useTb3)
+    {
+        int wdl = tb3_probe(pos.pieces(WHITE), pos.pieces(BLACK), pos.pieces(PAWN),
+                            pos.pieces(KNIGHT), pos.pieces(BISHOP), pos.pieces(ROOK),
+                            pos.pieces(QUEEN), pos.pieces(KING), pos.side_to_move(), pos.ep_square());
+        if (wdl <= WDLWin)
+            return WDLScore(wdl);
+        *result = FAIL;
+        return WDLDraw;
+    }
     return search<false>(pos, result);
 }
 
@@ -1732,7 +1760,7 @@ Config Tablebases::rank_root_moves(const OptionsMap&  options,
     if (config.cardinality >= popcount(pos.pieces()) && !pos.can_castle(ANY_CASTLING))
     {
         // Rank moves using DTZ tables
-        config.rootInTB = root_probe(pos, rootMoves, options["Syzygy50MoveRule"], rankDTZ);
+        config.rootInTB = !useTb3 && root_probe(pos, rootMoves, options["Syzygy50MoveRule"], rankDTZ);
 
         if (!config.rootInTB)
         {

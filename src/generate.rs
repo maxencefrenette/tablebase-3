@@ -1,6 +1,13 @@
-use super::*;
 use shakmaty::{CastlingMode, Setup};
+use shakmaty::{
+    Chess,
+    Color::*,
+    Position,
+    Role::{self, *},
+    Square,
+};
 use std::collections::VecDeque;
+use tablebase_probe::{BYTES, Tablebase, block, index, slot};
 
 fn positions(role: Role, mut visit: impl FnMut(usize, Chess)) {
     for extra in Square::ALL {
@@ -27,57 +34,52 @@ fn positions(role: Role, mut visit: impl FnMut(usize, Chess)) {
     }
 }
 
-impl Tablebase {
-    /// Solve the least fixed point of positions where the stronger side can force mate.
-    pub fn generate() -> Self {
-        let mut tb = Self {
-            bits: vec![0; BYTES],
-            four: Default::default(),
-        };
-        let mut parents = vec![Vec::<u32>::new(); BYTES * 8];
-        let mut remaining = vec![0u8; BYTES * 8];
-        let mut queue = VecDeque::new();
+/// Solve the least fixed point of positions where the stronger side can force mate.
+pub fn generate() -> Tablebase {
+    let mut bits = vec![0; BYTES];
+    let mut parents = vec![Vec::<u32>::new(); BYTES * 8];
+    let mut remaining = vec![0u8; BYTES * 8];
+    let mut queue = VecDeque::new();
 
-        for role in [Queen, Rook, Pawn] {
-            positions(role, |i, pos| {
-                debug_assert_eq!(index(&pos), Some(i));
-                let moves = pos.legal_moves();
-                if moves.is_empty() && pos.is_check() {
-                    queue.push_back(i);
-                }
-                // The attacker needs one winning move. The defender must
-                // lose after every legal reply.
-                remaining[i] = if pos.turn() == White {
-                    1
-                } else {
-                    moves.len() as u8
-                };
-                for m in moves {
-                    let mut child = pos.clone();
-                    child.play_unchecked(m);
-                    // Draws still count as defensive escapes. Keep one edge per
-                    // move even when symmetric moves have the same destination.
-                    if let Some(j) = index(&child) {
-                        parents[j].push(i as u32);
-                    }
-                }
-            });
-        }
-
-        while let Some(i) = queue.pop_front() {
-            debug_assert!(!tb.won(i));
-            tb.bits[i / 8] |= 1 << (i % 8);
-            for &parent in &parents[i] {
-                let p = parent as usize;
-                if remaining[p] == 0 {
-                    continue;
-                }
-                remaining[p] -= 1;
-                if remaining[p] == 0 {
-                    queue.push_back(p);
+    for role in [Queen, Rook, Pawn] {
+        positions(role, |i, pos| {
+            debug_assert_eq!(index(pos.board(), pos.turn()), Some(i));
+            let moves = pos.legal_moves();
+            if moves.is_empty() && pos.is_check() {
+                queue.push_back(i);
+            }
+            // The attacker needs one winning move. The defender must
+            // lose after every legal reply.
+            remaining[i] = if pos.turn() == White {
+                1
+            } else {
+                moves.len() as u8
+            };
+            for m in moves {
+                let mut child = pos.clone();
+                child.play_unchecked(m);
+                // Draws still count as defensive escapes. Keep one edge per
+                // move even when symmetric moves have the same destination.
+                if let Some(j) = index(child.board(), child.turn()) {
+                    parents[j].push(i as u32);
                 }
             }
-        }
-        tb
+        });
     }
+
+    while let Some(i) = queue.pop_front() {
+        debug_assert!(bits[i / 8] & (1 << (i % 8)) == 0);
+        bits[i / 8] |= 1 << (i % 8);
+        for &parent in &parents[i] {
+            let p = parent as usize;
+            if remaining[p] == 0 {
+                continue;
+            }
+            remaining[p] -= 1;
+            if remaining[p] == 0 {
+                queue.push_back(p);
+            }
+        }
+    }
+    Tablebase::from_three(bits)
 }

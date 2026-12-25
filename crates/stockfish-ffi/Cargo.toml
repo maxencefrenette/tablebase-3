@@ -1,0 +1,11 @@
+[package]
+name = "stockfish-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+shakmaty.workspace = true
+tablebase-probe.workspace = true

@@ -1,2 +1,9 @@
 [tools]
 rust = "1.100.1"
+
+[tasks.stockfish]
+description = "Build Stockfish with the Rust WDL probe library"
+run = """
+cargo build --release -p stockfish-ffi
+make -C stockfish/src -j4 build ARCH=native EXTRALDFLAGS=../../target/release/libstockfish_ffi.a
+"""

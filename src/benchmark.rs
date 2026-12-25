@@ -15,7 +15,8 @@ use tablebase_3::Tablebase;
 
 const HELP: &str = "usage: tablebase-3 benchmark [--table KQvKR] [--probes N]
 Samples legal positions uniformly by material class, or just the chosen table.
-Defaults to 1,000,000 probes. Loading and position generation are excluded.";
+Defaults to 1,000,000 probes. Loading and position generation are excluded.
+Use benchmark elo --help for Stockfish matches.";
 
 fn material(name: &str) -> Result<Vec<Piece>, &'static str> {
     let invalid = "expected a table like KQvKR, KBNvK or KPvK (up to four pieces)";
@@ -35,7 +36,7 @@ fn material(name: &str) -> Result<Vec<Piece>, &'static str> {
     Ok(pieces)
 }
 
-fn sample(rng: &mut Rng, pieces: &[Piece]) -> Chess {
+pub(super) fn sample(rng: &mut Rng, pieces: &[Piece]) -> Chess {
     'retry: loop {
         let mut setup = Setup::empty();
         setup.turn = if rng.bool() { White } else { Black };

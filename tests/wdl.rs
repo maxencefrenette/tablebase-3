@@ -4,7 +4,7 @@ use tablebase_3::{Tablebase, Wdl::*};
 #[test]
 fn round_trip() {
     let path = std::env::temp_dir().join(format!("tb3-{}.wdl", std::process::id()));
-    Tablebase::generate().save(&path).unwrap();
+    tablebase_3::generate().save(&path).unwrap();
     let tb = Tablebase::load(&path).unwrap();
     std::fs::write(&path, b"bad").unwrap();
     assert!(Tablebase::load(&path).is_err());
@@ -27,12 +27,19 @@ fn round_trip() {
         assert_eq!(tb.probe(&pos), Ok(result), "{fen}");
     }
     assert!(tb.probe(&Chess::default()).is_err());
+    // An en passant capture into a smaller table does not cover the root.
+    let ep = "8/8/8/8/2pP4/8/8/K5k1 b - d3 0 1"
+        .parse::<Fen>()
+        .unwrap()
+        .into_position(CastlingMode::Standard)
+        .unwrap();
+    assert!(tb.probe(&ep).is_err());
 }
 
 #[test]
 #[ignore = "full board census, run with cargo test --release -- --include-ignored"]
 fn exhaustive() {
-    let tb = Tablebase::generate();
+    let tb = tablebase_3::generate();
     for role in [Pawn, Knight, Bishop, Rook, Queen] {
         for owner in [White, Black] {
             let mut wins = 0;
@@ -96,7 +103,7 @@ fn exhaustive() {
 #[ignore = "generates all four-man tables, run in release mode"]
 fn four_man_round_trip() {
     let path = std::env::temp_dir().join(format!("tb4-{}.wdl", std::process::id()));
-    Tablebase::generate_four().save(&path).unwrap();
+    tablebase_3::generate_four().save(&path).unwrap();
     let tb = Tablebase::load(&path).unwrap();
     std::fs::remove_file(path).unwrap();
 

@@ -1,4 +1,5 @@
 mod benchmark;
+mod elo;
 
 use shakmaty::{CastlingMode, Chess, fen::Fen};
 use std::{env, error::Error, fs, path::Path};
@@ -17,7 +18,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [cmd] if cmd == "generate" => {
-            let tb = Tablebase::generate_four();
+            let tb = tablebase_3::generate_four();
             fs::create_dir_all(&dir)?;
             tb.save(&path)?;
             println!(
@@ -33,9 +34,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .into_position(CastlingMode::Standard)?;
             println!("{:?}", load()?.probe(&pos)?);
         }
+        [cmd, mode, rest @ ..] if cmd == "benchmark" && mode == "elo" => elo::run(rest, &path)?,
         [cmd, rest @ ..] if cmd == "benchmark" => benchmark::run(rest, load)?,
         _ => return Err(
-            "usage: tablebase-3 generate | probe <FEN> | benchmark [--table KQvKR] [--probes N]"
+            "usage: tablebase-3 generate | probe <FEN> | benchmark [--table KQvKR] [--probes N] | benchmark elo --help"
                 .into(),
         ),
     }
