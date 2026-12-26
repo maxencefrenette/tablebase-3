@@ -12,7 +12,8 @@ use std::{
 
 static TABLE: RwLock<Option<Tablebase>> = RwLock::new(None);
 
-/// Return the maximum supported piece count, or zero on failure.
+/// Return the probe ceiling, or zero on failure. The benchmark deliberately
+/// attempts unsupported classes so their misses can be indexed.
 ///
 /// # Safety
 /// The caller supplies a valid NUL-terminated path for the duration of the call.
@@ -22,7 +23,13 @@ pub unsafe extern "C" fn tb3_load(path: *const c_char) -> i32 {
     let table = path.to_str().ok().and_then(|s| Tablebase::load(s).ok());
     let count = table.as_ref().map_or(0, Tablebase::max_pieces);
     *TABLE.write().unwrap() = table;
-    count as i32
+    let mode = std::env::var("TB3_BENCHMARK").unwrap_or_default();
+    crate::coverage::enable(mode == "trace");
+    if count > 0 && matches!(mode.as_str(), "trace" | "plain") {
+        7
+    } else {
+        count as i32
+    }
 }
 
 fn color(turn: i32) -> Option<Color> {
@@ -147,10 +154,14 @@ pub extern "C" fn tb3_probe_wdl(
     turn: i32,
     ep: i32,
 ) -> i32 {
+    crate::coverage::record(white, black, [pawn, knight, bishop, rook, queen], 'w');
     let table = TABLE.read().unwrap();
     let Some(tb) = table.as_ref() else {
         return i32::MAX;
     };
+    if (white | black).count_ones() as usize > tb.max_pieces() {
+        return i32::MAX;
+    }
     match tb.probe_wdl_stockfish(
         white, black, pawn, knight, bishop, rook, queen, king, turn, ep,
     ) {
@@ -174,10 +185,14 @@ pub extern "C" fn tb3_probe_dtz(
     turn: i32,
     ep: i32,
 ) -> i32 {
+    crate::coverage::record(white, black, [pawn, knight, bishop, rook, queen], 'd');
     let table = TABLE.read().unwrap();
     let Some(tb) = table.as_ref() else {
         return i32::MAX;
     };
+    if (white | black).count_ones() as usize > tb.max_pieces() {
+        return i32::MAX;
+    }
     tb.probe_dtz_stockfish(
         white, black, pawn, knight, bishop, rook, queen, king, turn, ep,
     )

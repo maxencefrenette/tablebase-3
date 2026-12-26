@@ -156,6 +156,9 @@ impl Tablebase {
                 data.sliders[i]
             } else {
                 let (pawn, slot) = super::kpk::distance_key(board, turn)?;
+                if pawn.to_usize() >= 48 {
+                    crate::coverage::promotions();
+                }
                 let distances =
                     data.pawn[pawn.to_usize()].get_or_init(|| super::kpk::distances(self, pawn));
                 distances[slot]
@@ -178,6 +181,7 @@ impl Tablebase {
         for m in pos.legal_moves() {
             let mut child = pos.clone();
             child.play_unchecked(m);
+            crate::coverage::dependency(child.board());
             if self.probe_wdl(&child).ok()? == Wdl::Loss {
                 if m.is_zeroing() {
                     return Some(1);
@@ -191,5 +195,34 @@ impl Tablebase {
     fn loss_plies(&self, data: &Distances, board: &Board, turn: Color) -> u8 {
         let (id, i) = four::address(board, turn);
         data.four[id].get(&self.four.0[id], i)
+    }
+}
+
+// Hash logical tables separately in the benchmark, independent of compression.
+// For implicit tables, presence (especially DTZ availability) still matters.
+impl Tablebase {
+    pub fn visit_payloads(&self, mut visit: impl FnMut(&str, &[u8], Option<&[u8]>)) {
+        let classes = self.material_classes();
+        for (i, pieces) in classes.iter().enumerate() {
+            let name = super::material_name(pieces);
+            let (wdl, dtz) = if pieces.len() == 4 {
+                let id = i - (classes.len() - self.four.0.len());
+                (
+                    self.four.0[id].as_slice(),
+                    self.distances.as_ref().map(|d| d.four[id].plies.as_slice()),
+                )
+            } else if matches!(name.as_str(), "KQvK" | "KRvK") {
+                let start = usize::from(name == "KRvK") * BYTES / 2;
+                (
+                    &self.bits[start..start + BYTES / 2],
+                    self.distances
+                        .as_ref()
+                        .map(|d| &d.sliders[start * 8..(start + BYTES / 2) * 8]),
+                )
+            } else {
+                (&[][..], self.distances.as_ref().map(|_| &[][..]))
+            };
+            visit(&name, wdl, dtz);
+        }
     }
 }

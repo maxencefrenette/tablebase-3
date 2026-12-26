@@ -37,6 +37,8 @@
 #include "types.h"
 #include "ucioption.h"
 
+extern "C" void tb3_coverage();
+
 namespace Stockfish {
 
 constexpr auto StartFEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -129,6 +131,11 @@ void UCIEngine::loop() {
 
         // Add custom non-UCI commands, mainly for debugging purposes.
         // These commands must not be used during a search!
+        else if (token == "tb3coverage")
+        {
+            engine.wait_for_search_finished();
+            tb3_coverage();
+        }
         else if (token == "flip")
             engine.flip();
         else if (token == "bench")

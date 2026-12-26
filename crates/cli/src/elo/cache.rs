@@ -1,0 +1,281 @@
+//! Immutable benchmark records. Store sparse probe lists per game and
+//! rebuild the reverse bitsets on load. Bit 2*i is candidate White.
+use super::{Game, Result, material};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
+use tablebase_probe::{Tablebase, material_name};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    pub pairs: usize,
+    pub skip: usize,
+    pub seed: u64,
+    pub nodes: Option<u64>,
+    pub filter: Option<String>,
+    pub captures_only: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            pairs: 2500,
+            skip: 0,
+            seed: 42,
+            nodes: None,
+            filter: None,
+            captures_only: false,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Cache {
+    pub settings: Settings,
+    pub engine: String,
+    pub book: String,
+    pub database: String,
+    pub bytes: u64,
+    pub tables: BTreeMap<String, String>,
+    pub games: Vec<Game>,
+}
+
+pub fn directory() -> PathBuf {
+    crate::workspace_root().join("target/elo/cache")
+}
+
+pub fn path(name: &str) -> Result<PathBuf> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+    {
+        return Err("use a cache name containing letters, digits, dash, dot or underscore".into());
+    }
+    Ok(directory().join(format!("{name}.json")))
+}
+
+pub fn hash(path: &Path) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(File::open(path)?)?;
+    Ok(h.finalize().to_hex().to_string())
+}
+
+pub fn payloads(tb: &Tablebase) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    tb.visit_payloads(|name, wdl, dtz| {
+        map.insert(format!("w:{name}"), blake3::hash(wdl).to_hex().to_string());
+        if let Some(d) = dtz {
+            map.insert(format!("d:{name}"), blake3::hash(d).to_hex().to_string());
+        }
+    });
+    map
+}
+
+// Version the match rules, clock, UCI settings and trace protocol together.
+const VERSION: &str = "tb3-v2/1000+10ms/hash4/threads1/max7";
+impl Cache {
+    pub fn load(name: &str) -> Result<Self> {
+        let bytes = fs::read(path(name)?).map_err(|e| format!("cannot load {name}: {e}"))?;
+        let pos = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("invalid benchmark cache")?;
+        let (header, data) = (&bytes[..pos], &bytes[pos + 1..]);
+        if header != format!("{VERSION} {}", blake3::hash(data)).as_bytes() {
+            return Err("incompatible or damaged cache, rebuild with --save".into());
+        }
+        let c: Self = serde_json::from_slice(data)?;
+        if c.games.len() != 2 * c.settings.pairs || c.games.iter().any(|g| g.points > 2) {
+            return Err("invalid cache game count or score".into());
+        }
+        Ok(c)
+    }
+    pub fn snapshot(&self) -> PathBuf {
+        directory().join(format!("{}.wdl", self.database))
+    }
+    pub fn save(&self, name: &str, table: &Path) -> Result<()> {
+        let file = path(name)?;
+        fs::create_dir_all(directory())?;
+        if self.settings.nodes.is_none() {
+            // Timed comparisons replay both versions. Share identical snapshots.
+            let snapshot = self.snapshot();
+            if snapshot.exists() && hash(&snapshot)? != self.database {
+                return Err("corrupt incumbent snapshot".into());
+            }
+            if !snapshot.exists() {
+                let tmp = snapshot.with_extension(format!("{}.tmp", std::process::id()));
+                fs::copy(table, &tmp)?;
+                if hash(&tmp)? != self.database {
+                    fs::remove_file(tmp)?;
+                    return Err("tables changed during benchmark".into());
+                }
+                fs::rename(tmp, &snapshot)?;
+            }
+        }
+        let data = serde_json::to_vec(self)?;
+        let mut out = File::create_new(&file)?;
+        writeln!(out, "{VERSION} {}", blake3::hash(&data))?;
+        out.write_all(&data)?;
+        println!("Saved {}", file.display());
+        Ok(())
+    }
+
+    pub fn validate(&self, settings: &Settings, engine: &str, book: &str) -> Result<()> {
+        if self.engine != engine || self.book != book || &self.settings != settings {
+            return Err("cache mismatch: engine (including embedded NNUE), book, selection or time control changed".into());
+        }
+        Ok(())
+    }
+
+    pub fn changes(
+        &self,
+        declared: &str,
+        new: &BTreeMap<String, String>,
+    ) -> Result<BTreeSet<String>> {
+        let mut keys = BTreeSet::new();
+        for item in declared.split(',') {
+            let (kind, raw) = item.split_once(':').unwrap_or(("", item));
+            let pieces = material(raw)?;
+            if pieces.len() > 7 {
+                return Err("coverage is limited to seven pieces".into());
+            }
+            let name = material_name(&pieces);
+            match kind {
+                "dtz" => {
+                    keys.insert(format!("d:{name}"));
+                }
+                "wdl" | "" => {
+                    keys.insert(format!("w:{name}"));
+                    if kind.is_empty() {
+                        keys.insert(format!("d:{name}"));
+                    }
+                }
+                _ => return Err("expected NAME, wdl:NAME or dtz:NAME".into()),
+            }
+        }
+        // Never trust an incomplete declaration when payloads differ.
+        for key in self.tables.keys().chain(new.keys()) {
+            if self.tables.get(key) != new.get(key) && keys.insert(key.clone()) {
+                println!("Including additional changed payload {key}");
+            }
+        }
+        Ok(keys)
+    }
+}
+
+#[derive(Default)]
+pub struct Index(BTreeMap<String, Vec<u64>>);
+impl Index {
+    pub fn build(games: &[Game]) -> Self {
+        let mut index = Self::default();
+        for (i, g) in games.iter().enumerate() {
+            for key in &g.coverage {
+                let bits = index
+                    .0
+                    .entry(key.clone())
+                    .or_insert_with(|| vec![0; games.len().div_ceil(64)]);
+                bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+        index
+    }
+    pub fn affected(&self, keys: &BTreeSet<String>, n: usize) -> Vec<bool> {
+        let mut union = vec![0u64; n.div_ceil(64)];
+        for key in keys {
+            // A DTZ probe also reads WDL. "i" denotes internal WDL lookups.
+            let name = &key[2..];
+            let kinds = if key.starts_with("w:") { "wdi" } else { "d" };
+            for kind in kinds.chars() {
+                if let Some(bits) = self.0.get(&format!("{kind}:{name}")) {
+                    for (dst, src) in union.iter_mut().zip(bits) {
+                        *dst |= src;
+                    }
+                }
+            }
+        }
+        (0..n)
+            .map(|i| union[i / 64] & (1 << (i % 64)) != 0)
+            .collect()
+    }
+    pub fn report(&self) {
+        let mut rows: Vec<_> = self
+            .0
+            .iter()
+            .map(|(k, bits)| (bits.iter().map(|b| b.count_ones()).sum::<u32>(), k))
+            .collect();
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        println!("Games by attempted probe (w WDL, d DTZ, i internal WDL)");
+        let mut out = std::io::stdout().lock();
+        for (count, k) in rows {
+            if writeln!(out, "{k}\t{count}").is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Cache {
+        Cache {
+            settings: Settings::default(),
+            engine: "engine".into(),
+            book: "book".into(),
+            database: "hash".into(),
+            bytes: 0,
+            tables: BTreeMap::from([("d:KQvK".into(), "old".into())]),
+            games: vec![],
+        }
+    }
+    #[test]
+    fn payload_and_declared_changes_are_unioned() -> Result<()> {
+        let old = fixture();
+        let new = BTreeMap::from([("w:KQvKR".into(), "new".into())]);
+        let keys = old.changes("KRPvKrpp,dtz:krvkp", &new)?;
+        assert_eq!(
+            keys,
+            BTreeSet::from(
+                ["w:KQvKR", "d:KQvK", "w:KRPPvKRP", "d:KRPPvKRP", "d:KRvKP"].map(String::from)
+            )
+        );
+        assert!(old.changes("KPPPPPPvK", &new).is_err());
+        Ok(())
+    }
+    #[test]
+    fn dependencies_and_bitset_boundaries() {
+        let mut games = vec![Game::default(); 130];
+        games[0].coverage = vec!["w:KQvK".into()];
+        games[63].coverage = vec!["d:KQvK".into()];
+        games[64].coverage = vec!["i:KQvK".into()];
+        games[129].coverage = vec!["w:KQvKR".into(), "d:KQvK".into()];
+        let index = Index::build(&games);
+        let ids = |key: &str| {
+            index
+                .affected(&BTreeSet::from([key.to_owned()]), games.len())
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.then_some(i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("d:KQvK"), [63, 129]);
+        assert_eq!(ids("w:KQvK"), [0, 63, 64, 129]);
+        assert!(ids("w:KQvKP").is_empty());
+    }
+    #[test]
+    fn reject_different_inputs() {
+        let old = fixture();
+        let mut cfg = old.settings.clone();
+        assert!(old.validate(&cfg, "engine", "book").is_ok());
+        assert!(old.validate(&cfg, "changed", "book").is_err());
+        assert!(old.validate(&cfg, "engine", "changed").is_err());
+        cfg.nodes = Some(1000);
+        assert!(old.validate(&cfg, "engine", "book").is_err());
+        assert!(path("../name").is_err());
+    }
+}

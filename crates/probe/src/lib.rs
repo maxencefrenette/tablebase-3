@@ -8,6 +8,8 @@ use shakmaty::{
 };
 use std::{fs, io, path::Path};
 
+mod coverage;
+pub use coverage::material_name;
 mod distance;
 mod ffi;
 pub mod four;
@@ -116,7 +118,12 @@ impl Tablebase {
         if pos.board().occupied().count() > self.max_pieces() {
             return Err("position exceeds loaded tablebase size");
         }
-        four::with_ep(pos, |child| self.probe_board(child.board(), child.turn()))
+        four::with_ep(pos, |child| {
+            if pos.ep_square(shakmaty::EnPassantMode::Always).is_some() {
+                coverage::dependency(child.board());
+            }
+            self.probe_board(child.board(), child.turn())
+        })
     }
 
     /// Direct lookup for a legal board without castling or en passant rights.
