@@ -38,7 +38,8 @@ const HELP: &str = "Usage: tablebase-3 benchmark [options]
 
 Measure endgame Elo on UHO_endgames_4555_v2. Play both colors with the
 same Stockfish executable, one thread and 4 MiB hash per side. The baseline
-uses no tables by default. Run mise run benchmark-setup once to get started.
+uses no tables by default. Each side gets 1s + 10ms per move.
+Run mise run benchmark-setup once to get started.
 
   --pairs N       Sample without replacement (default 2500).
   --seed N        Shuffle seed (default 42).
@@ -47,9 +48,7 @@ uses no tables by default. Run mise run benchmark-setup once to get started.
   --against NAME  Compare against a saved incumbent. Inherit its settings.
   --changed LIST  Replay probes of e.g. KRPPvKRP,dtz:KQvKR (includes misses).
                   Other changed payloads are added automatically.
-  --audit N       Check N random skipped games (fixed nodes, default 1%).
   --coverage      List probe frequencies by material and kind.
-  --nodes N       Deterministic diagnostic instead of the 1s + 10ms clock.
   --jobs N        Concurrent pairs (default all available cores).
   --table NAME    Keep starts with material that can reach NAME in either
                   orientation, allowing captures and promotions.
@@ -65,7 +64,7 @@ Timed screens rerun both versions against raw Stockfish on affected pairs.
 These screens and timed --coverage --baseline-tables matches also report a
 delta adjusted by the forecast before the first changed probe. This assumes
 no earlier effect and zero gain on skipped games. For full confirmation omit
---changed and --coverage. Fixed --nodes reuses unaffected scores.
+--changed and --coverage.
 Use --against NAME --count [--coverage] to inspect a saved run.
 Filtering selects starting positions. All loaded tables remain active.
 Use benchmark-speed for random probe timing.";
@@ -73,6 +72,7 @@ Use benchmark-speed for random probe timing.";
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Native,
+    #[cfg(test)]
     Plain,
     Trace,
 }
@@ -113,6 +113,7 @@ impl Engine {
                 "TB3_BENCHMARK",
                 match mode {
                     Mode::Native => "",
+                    #[cfg(test)]
                     Mode::Plain => "plain",
                     Mode::Trace => "trace",
                 },
@@ -272,15 +273,12 @@ struct Game {
 struct Clock([Duration; 2]);
 
 impl Clock {
-    fn go(&self, nodes: Option<u64>) -> String {
-        match nodes {
-            Some(n) => format!("go nodes {n}"),
-            None => format!(
-                "go wtime {} btime {} winc 10 binc 10",
-                self.0[0].as_millis().max(1),
-                self.0[1].as_millis().max(1)
-            ),
-        }
+    fn go(&self) -> String {
+        format!(
+            "go wtime {} btime {} winc 10 binc 10",
+            self.0[0].as_millis().max(1),
+            self.0[1].as_millis().max(1)
+        )
     }
     fn charge(&mut self, side: Color, elapsed: Duration) -> bool {
         let time = &mut self.0[usize::from(side == Black)];
@@ -297,7 +295,6 @@ fn play(
     mut engines: [&mut Engine; 2],
     mut pos: Chess,
     assisted: Color,
-    nodes: Option<u64>,
     watch: Option<&BTreeSet<String>>,
 ) -> Result<Game> {
     let mut clock = Clock([Duration::from_secs(1); 2]);
@@ -339,7 +336,7 @@ fn play(
         let enabled = pos.turn() == assisted;
         let engine = &mut engines[usize::from(enabled)];
         let before_move = engine.elapsed;
-        let m = engine.choose(&pos, &history, &clock.go(nodes))?;
+        let m = engine.choose(&pos, &history, &clock.go())?;
         let spent = engine.elapsed - before_move;
         if engine.mode == Mode::Trace
             && prior.is_none()
@@ -359,7 +356,7 @@ fn play(
                 coverage.extend(keys);
             }
         }
-        if nodes.is_none() && !clock.charge(pos.turn(), spent) {
+        if !clock.charge(pos.turn(), spent) {
             flagged = Some(usize::from(enabled));
             let score = if pos.has_insufficient_material(!pos.turn()) {
                 1
@@ -485,7 +482,6 @@ impl Match<'_> {
     fn run(
         &self,
         starts: &[Chess],
-        nodes: Option<u64>,
         work: &[usize],
         mut collect: impl FnMut(usize, Game, Option<Game>) -> Result<()>,
     ) -> Result<()> {
@@ -529,13 +525,7 @@ impl Match<'_> {
                             let color = if id.is_multiple_of(2) { White } else { Black };
                             let [control, candidate] = &mut engines;
                             let mut play_one = |opponent: &mut Engine| {
-                                play(
-                                    [control, opponent],
-                                    pos.clone(),
-                                    color,
-                                    nodes,
-                                    self.watch.as_ref(),
-                                )
+                                play([control, opponent], pos.clone(), color, self.watch.as_ref())
                             };
                             // Counterbalance order within each pair. Each timed run
                             // has a fresh raw opponent game and independent clocks.
@@ -598,13 +588,12 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     let mut binary = default_binary();
     let (mut table, mut baseline, mut log) = (path, None, None);
     let (mut count, mut verbose, mut coverage, mut captures_only) = (false, false, false, false);
-    let (mut changed, mut against, mut save, mut audit) = (None, None, None, None::<usize>);
-    let (mut pairs, mut seed, mut skip, mut nodes, mut filter) = (None, None, None, None, None);
+    let (mut changed, mut against, mut save) = (None, None, None);
+    let (mut pairs, mut seed, mut skip, mut filter) = (None, None, None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().map(String::as_str).ok_or(HELP);
         match arg.as_str() {
-            "--nodes" => nodes = Some(value()?.parse()?),
             "--pairs" => pairs = Some(value()?.parse()?),
             "--seed" => seed = Some(value()?.parse()?),
             "--skip" => skip = Some(value()?.parse()?),
@@ -620,7 +609,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             "--save" => save = Some(value()?),
             "--against" => against = Some(value()?),
             "--changed" => changed = Some(value()?),
-            "--audit" => audit = Some(value()?.parse()?),
             "--coverage" => coverage = true,
             "--help" | "-h" => {
                 println!("{HELP}");
@@ -646,9 +634,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     }
     let old = against.map(Cache::load).transpose()?;
     let mut settings = old.as_ref().map(|c| c.settings.clone()).unwrap_or_default();
-    if let Some(n) = nodes {
-        settings.nodes = Some(n)
-    }
     if let Some(n) = pairs {
         settings.pairs = n
     }
@@ -663,18 +648,15 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     }
     settings.captures_only |= captures_only;
     let Settings {
-        nodes,
         pairs,
         seed,
         skip,
         ref filter,
         captures_only,
+        ..
     } = settings;
-    if jobs == 0 || pairs == 0 || nodes == Some(0) {
-        return Err("nodes, jobs and pairs must be positive".into());
-    }
-    if audit.is_some() && (changed.is_none() || nodes.is_none()) {
-        return Err("--audit requires a fixed-node --changed comparison".into());
+    if jobs == 0 || pairs == 0 {
+        return Err("jobs and pairs must be positive".into());
     }
     if captures_only && filter.is_none() {
         return Err("--captures-only requires --table".into());
@@ -772,36 +754,20 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         keys = Some(changed_keys);
         let n = selected.iter().filter(|&&v| v).count();
         println!("{n}/{} cached games touched the changed tables", 2 * pairs);
-        if nodes.is_none() {
-            for pair in selected.as_chunks_mut::<2>().0 {
-                let any = pair[0] || pair[1];
-                pair.fill(any);
-            }
-            println!(
-                "Timed screen: fresh comparisons on selected pairs only. Omit --changed for full confirmation."
-            );
+        for pair in selected.as_chunks_mut::<2>().0 {
+            let any = pair[0] || pair[1];
+            pair.fill(any);
         }
-    }
-    let mut work: Vec<_> = (0..2 * pairs).filter(|&i| selected[i]).collect();
-    if nodes.is_some() && changed.is_some() {
-        let mut rest: Vec<_> = (0..2 * pairs).filter(|&i| !selected[i]).collect();
-        Rng::with_seed(seed ^ fastrand::u64(..)).shuffle(&mut rest);
-        let n = audit.unwrap_or(rest.len().div_ceil(100)).min(rest.len());
         println!(
-            "Replaying {} games, auditing {n}, reusing {} results",
-            work.len(),
-            rest.len() - n
+            "Timed screen: fresh comparisons on selected pairs only. Omit --changed for full confirmation."
         );
-        work.extend_from_slice(&rest[..n]);
     }
-    if nodes.is_none() && work.is_empty() {
+    let work: Vec<_> = (0..2 * pairs).filter(|&i| selected[i]).collect();
+    if work.is_empty() {
         println!("No selected pairs. No timed estimate available.");
         return Ok(());
     }
-    let incumbent = old
-        .as_ref()
-        .filter(|_| nodes.is_none())
-        .map(Cache::snapshot);
+    let incumbent = old.as_ref().map(Cache::snapshot);
     if let (Some(c), Some(snapshot)) = (&old, &incumbent)
         && cache::hash(snapshot)? != c.database
     {
@@ -833,22 +799,11 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             i128::from(bytes) - i128::from(c.bytes)
         );
     }
-    let budget = nodes.map_or_else(
-        || "1s + 10ms/move per side".to_string(),
-        |n| format!("{n} nodes/move"),
-    );
     println!(
-        "{pairs} source pairs | {budget} | seed {seed} | skip {skip} | jobs {}",
+        "{pairs} source pairs | 1s + 10ms/move per side | seed {seed} | skip {skip} | jobs {}",
         jobs.min(work.len())
     );
-    // Only coverage and cache replays need probes of missing classes.
-    let mode = if trace {
-        Mode::Trace
-    } else if nodes.is_some() && old.is_some() {
-        Mode::Plain
-    } else {
-        Mode::Native
-    };
+    let mode = if trace { Mode::Trace } else { Mode::Native };
     let limit = if mode == Mode::Native { cardinality } else { 7 };
     println!(
         "Candidate {} ({cardinality} pieces) | baseline tables {control} | probe limit {limit}",
@@ -856,9 +811,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     );
     let mut games: Vec<Option<Game>> = (0..2 * pairs).map(|_| None).collect();
     let mut fresh: Vec<Option<Game>> = (0..2 * pairs).map(|_| None).collect();
-    let watch = if nodes.is_some() {
-        None
-    } else if let Some(base) = baseline.as_ref().filter(|_| coverage) {
+    let watch = if let Some(base) = baseline.as_ref().filter(|_| coverage) {
         let prior = cache::payloads(&tablebase_probe::Tablebase::load(base)?);
         let changed = cache::different(&prior, &tables);
         (!changed.is_empty()).then(|| cache::probe_keys(&changed))
@@ -875,19 +828,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         watch,
         cardinality,
     };
-    runner.run(&starts, nodes, &work, |id, g, other| {
-        if !selected[id] {
-            let prior = &old.as_ref().unwrap().games[id];
-            if prior.history != g.history
-                || prior.points != g.points
-                || prior.coverage != g.coverage
-            {
-                return Err(format!(
-                    "audit failed for game {id}: skipped game diverged, rebuild the cache"
-                )
-                .into());
-            }
-        }
+    runner.run(&starts, &work, |id, g, other| {
         if let Some(f) = &mut log {
             log_game(f, id, skip, &g)?;
         }
@@ -907,23 +848,14 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     {
         return Err("benchmark inputs changed during run".into());
     }
-    let ids: Vec<_> = (0..2 * pairs)
-        .filter(|&i| nodes.is_some() || selected[i])
-        .collect();
     let prior = old.map(|c| c.games).unwrap_or_default();
     let games: Vec<Game> = games
         .into_iter()
         .enumerate()
         .map(|(i, g)| g.unwrap_or_else(|| prior[i].clone()))
         .collect();
-    let actual: Vec<_> = ids.iter().map(|&i| &games[i]).collect();
-    let reference: Vec<_> = if prior.is_empty() {
-        Vec::new()
-    } else {
-        ids.iter()
-            .map(|&i| fresh[i].as_ref().unwrap_or(&prior[i]))
-            .collect()
-    };
+    let actual: Vec<_> = work.iter().map(|&i| &games[i]).collect();
+    let reference: Vec<_> = fresh.iter().flatten().collect();
     if let Some(keys) = keys {
         let touched = Index::build(&games).affected(&keys, games.len());
         let n = work.iter().filter(|&&i| touched[i]).count();
@@ -943,7 +875,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     );
     let frequencies = coverage.then(|| Index::build(&games));
     if let Some(name) = save {
-        if nodes.is_none() && ids.len() < games.len() {
+        if work.len() < games.len() {
             println!(
                 "Untested games retained for coverage only. Timed scores are always replayed."
             );
@@ -973,12 +905,11 @@ mod tests {
     #[test]
     fn increment_is_credited_only_after_a_move_in_time() {
         let mut clock = Clock([Duration::from_secs(1); 2]);
-        assert_eq!(clock.go(None), "go wtime 1000 btime 1000 winc 10 binc 10");
+        assert_eq!(clock.go(), "go wtime 1000 btime 1000 winc 10 binc 10");
         assert!(clock.charge(Black, Duration::from_millis(999)));
         assert!(clock.charge(White, Duration::from_micros(12345)));
-        assert_eq!(clock.go(None), "go wtime 997 btime 11 winc 10 binc 10");
+        assert_eq!(clock.go(), "go wtime 997 btime 11 winc 10 binc 10");
         assert!(!clock.charge(Black, Duration::from_millis(11)));
-        assert_eq!(clock.go(Some(1000)), "go nodes 1000");
     }
 
     #[test]
@@ -1027,7 +958,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires mise run benchmark-setup"]
-    fn trace_preserves_fixed_work_games() -> Result<()> {
+    fn trace_preserves_search_results() -> Result<()> {
         let path = crate::workspace_root().join("data/4man.wdl");
         let starts = select(
             read_book(&crate::workspace_root().join(BOOK), None, false)?,
@@ -1035,27 +966,20 @@ mod tests {
             0,
             8,
         )?;
-        let run = |mode| -> Result<_> {
-            let mut engines = [
-                Engine::start(&default_binary(), None, Mode::Native)?,
-                Engine::start(&default_binary(), Some(&path), mode)?,
-            ];
+        let search = |mode| -> Result<_> {
+            let mut engine = Engine::start(&default_binary(), Some(&path), mode)?;
             let mut results = Vec::new();
-            let start = Instant::now();
             for pos in &starts {
-                for color in [White, Black] {
-                    let g = play(engines.each_mut(), pos.clone(), color, Some(1000), None)?;
-                    results.push((g.history, g.points));
-                }
+                engine.new_game()?;
+                let fen = Fen::from_position(pos, EnPassantMode::Legal);
+                let mv = engine.choose(pos, &format!("position fen {fen}"), "go depth 8")?;
+                results.push((mv, engine.last_nodes, engine.last_hits));
             }
-            eprintln!("16 games in {:?}", start.elapsed());
             Ok(results)
         };
-        let native = run(Mode::Native)?;
-        let plain = run(Mode::Plain)?;
-        let trace = run(Mode::Trace)?;
-        assert_eq!(trace, plain);
-        assert_eq!(native, plain);
+        let native = search(Mode::Native)?;
+        assert_eq!(native, search(Mode::Plain)?);
+        assert_eq!(native, search(Mode::Trace)?);
         Ok(())
     }
 

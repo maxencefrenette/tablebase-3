@@ -15,7 +15,9 @@ pub struct Settings {
     pub pairs: usize,
     pub skip: usize,
     pub seed: u64,
-    pub nodes: Option<u64>,
+    // Old timed records stored null. Reject legacy node budgets during decoding.
+    #[serde(default, rename = "nodes", skip_serializing)]
+    legacy_nodes: (),
     pub filter: Option<String>,
     pub captures_only: bool,
 }
@@ -26,7 +28,7 @@ impl Default for Settings {
             pairs: 2500,
             skip: 0,
             seed: 42,
-            nodes: None,
+            legacy_nodes: (),
             filter: None,
             captures_only: false,
         }
@@ -101,21 +103,19 @@ impl Cache {
     pub fn save(&self, name: &str, table: &Path) -> Result<()> {
         let file = path(name)?;
         fs::create_dir_all(directory())?;
-        if self.settings.nodes.is_none() {
-            // Timed comparisons replay both versions. Share identical snapshots.
-            let snapshot = self.snapshot();
-            if snapshot.exists() && hash(&snapshot)? != self.database {
-                return Err("corrupt incumbent snapshot".into());
+        // Timed comparisons replay both versions. Share identical snapshots.
+        let snapshot = self.snapshot();
+        if snapshot.exists() && hash(&snapshot)? != self.database {
+            return Err("corrupt incumbent snapshot".into());
+        }
+        if !snapshot.exists() {
+            let tmp = snapshot.with_extension(format!("{}.tmp", std::process::id()));
+            fs::copy(table, &tmp)?;
+            if hash(&tmp)? != self.database {
+                fs::remove_file(tmp)?;
+                return Err("tables changed during benchmark".into());
             }
-            if !snapshot.exists() {
-                let tmp = snapshot.with_extension(format!("{}.tmp", std::process::id()));
-                fs::copy(table, &tmp)?;
-                if hash(&tmp)? != self.database {
-                    fs::remove_file(tmp)?;
-                    return Err("tables changed during benchmark".into());
-                }
-                fs::rename(tmp, &snapshot)?;
-            }
+            fs::rename(tmp, &snapshot)?;
         }
         let data = serde_json::to_vec(self)?;
         let mut out = File::create_new(&file)?;
@@ -284,13 +284,22 @@ mod tests {
         assert!(ids("w:KQvKP").is_empty());
     }
     #[test]
+    fn only_timed_settings_are_compatible() {
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(json.get("nodes").is_none());
+        json["nodes"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Settings>(json.clone()).is_ok());
+        json["nodes"] = 1000.into();
+        assert!(serde_json::from_value::<Settings>(json).is_err());
+    }
+    #[test]
     fn reject_different_inputs() {
         let old = fixture();
         let mut cfg = old.settings.clone();
         assert!(old.validate(&cfg, "engine", "book").is_ok());
         assert!(old.validate(&cfg, "changed", "book").is_err());
         assert!(old.validate(&cfg, "engine", "changed").is_err());
-        cfg.nodes = Some(1000);
+        cfg.seed += 1;
         assert!(old.validate(&cfg, "engine", "book").is_err());
         assert!(path("../name").is_err());
     }
