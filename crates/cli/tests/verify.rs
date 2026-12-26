@@ -203,6 +203,10 @@ fn verify_five() {
     for (fen, d) in [
         ("3k4/7R/6K1/5P2/2q5/8/8/8 b - - 0 1", 0),
         ("3k4/7R/6K1/5P2/6q1/8/8/8 w - - 0 1", -100),
+        // WDL-only play drew these two won endgames at the 50-move limit.
+        // Cover both reconstruction of a win and a stored losing distance.
+        ("8/8/5Bb1/2k5/8/6K1/8/1R6 w - - 0 78", 33),
+        ("1r3b2/8/8/3K1k2/2N5/8/8/8 w - - 0 74", -24),
     ] {
         let pos = fen
             .parse::<shakmaty::fen::Fen>()

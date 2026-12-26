@@ -12,12 +12,12 @@ use std::sync::OnceLock;
 pub use storage::MAGIC;
 
 pub const PLANE: usize = 2 * 64 * 64;
-/// Distances use larger blocks than the more frequently queried WDL.
-pub const FRAME: usize = 32 * 1024;
 /// A row fixes all pieces except the normalized black king. Its 64
 /// placements need 16 bytes in the two-bit WDL plane.
 pub const ROW: usize = 16;
 pub const WDL_FRAME: usize = 8192;
+/// Number of slots covered by a WDL frame and its matching distance frame.
+pub const FRAME: usize = 4 * WDL_FRAME;
 pub const IDS: usize = 1000;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

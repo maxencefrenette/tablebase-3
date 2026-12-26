@@ -382,7 +382,27 @@ fn compact(rows: &mut Vec<u8>, source: &[u8], buffer: &mut [u8]) -> usize {
     used
 }
 
-// A section has a material ID, a distance flag and a byte count, then
+// Pack the distances of losing slots in a WDL frame. Complete losing
+// rows go first, so a uniform loss needs no mixed WDL decompression.
+// The remaining distances follow the same order as the mixed WDL rows.
+fn compact_losses(source: &[u8], buffer: &mut [u8]) -> usize {
+    let mut used = 0;
+    for uniform in [true, false] {
+        for row in source.chunks(4 * ROW) {
+            if row.iter().all(|v| v & 1 != 0) == uniform {
+                for &v in row {
+                    if v & 1 != 0 {
+                        buffer[used] = v / 2;
+                        used += 1;
+                    }
+                }
+            }
+        }
+    }
+    used
+}
+
+// A section has a material ID, a format tag and a byte count, then
 // one offset per independent frame plus an end offset. WDL sections
 // finish with a single checksummed frame for the row index.
 fn encode(data: &[u8], mat: Material, dtz: bool, out: &mut Vec<u8>) -> io::Result<()> {
@@ -394,22 +414,18 @@ fn encode(data: &[u8], mat: Material, dtz: bool, out: &mut Vec<u8>) -> io::Resul
     let width = if dtz { FRAME } else { WDL_FRAME };
     let blocks = data.len().div_ceil(width);
     out.extend_from_slice(&(mat.id() as u32).to_le_bytes());
-    out.extend_from_slice(&u32::from(dtz).to_le_bytes());
+    out.extend_from_slice(&(if dtz { 2u32 } else { 0 }).to_le_bytes());
     let start = out.len() + 4;
     out.resize(start + 4 * (blocks + 1), 0);
     for (i, chunk) in data.chunks(width).enumerate() {
         let off = (out.len() - start) as u32;
         out[start + 4 * i..][..4].copy_from_slice(&off.to_le_bytes());
-        let frame = if !dtz {
-            let used = compact(&mut rows, chunk, &mut block);
-            &block[..used]
-        } else if chunk.len() == FRAME {
-            chunk
+        let used = if dtz {
+            compact_losses(chunk, &mut block)
         } else {
-            block[..chunk.len()].copy_from_slice(chunk);
-            &block[..]
+            compact(&mut rows, chunk, &mut block)
         };
-        let len = encoder.compress_to_buffer(frame, &mut buf[..])?;
+        let len = encoder.compress_to_buffer(&block[..used], &mut buf[..])?;
         out.extend_from_slice(&buf[..len]);
     }
     let end = (out.len() - start) as u32;
@@ -428,13 +444,13 @@ const DTZ: &[&str] = &[
     "KBBvKB", "KBBvKN", "KBBvKP", "KBBvKQ", "KBBvKR", "KBNvKB", "KBNvKN", "KBNvKQ", "KBNvKR",
     "KBPvKB", "KBPvKN", "KBPvKP", "KBPvKR", "KNNvKB", "KNNvKN", "KNNvKP", "KNNvKQ", "KNNvKR",
     "KNPvKB", "KNPvKN", "KNPvKP", "KNPvKR", "KPPvKB", "KPPvKN", "KPPvKP", "KPPvKQ", "KPPvKR",
-    "KQBvKQ", "KQNvKQ", "KQPvKP", "KQPvKQ", "KQRvKQ", "KQRvKR", "KRBvKQ", "KRBvKR", "KRNvKQ",
-    "KRNvKR", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
+    "KQBvKQ", "KQNvKQ", "KQPvKP", "KQPvKQ", "KQRvKQ", "KQRvKR", "KRBvKB", "KRBvKN", "KRBvKQ",
+    "KRBvKR", "KRNvKQ", "KRNvKR", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
 ];
 
 // The WDL stream is identical whether or not we include distances.
-// For DTZ, only losing positions need an entry. Other slots are free to
-// duplicate neighboring values and compress to long runs.
+// Use the same filled slots in both sections so a loss can be located
+// directly by its rank in the WDL stream, even across illegal squares.
 fn encode_class(
     data: &mut [u8],
     mat: Material,
@@ -448,10 +464,6 @@ fn encode_class(
     encode(&wdl, mat, false, out)?;
     drop(wdl);
     if dtz {
-        for x in data.iter_mut() {
-            *x = if *x & 1 == 1 { *x / 2 } else { ILLEGAL };
-        }
-        fill(data);
         encode(data, mat, true, out)?;
     }
     Ok(promotions)
@@ -574,19 +586,35 @@ mod tests {
     }
 
     #[test]
+    fn distances_follow_uniform_losses_then_mixed_losses() {
+        let mut data = [0; 4 * ROW * 4];
+        data[2] = 1; // mate
+        data[3] = 2; // win, ignored
+        data[4] = 201; // loss in 100
+        data[64..128].fill(11);
+        data[156] = 9;
+        data[192..].fill(31);
+        let mut packed = [0; 256];
+        let used = compact_losses(&data, &mut packed);
+        assert_eq!(used, 131);
+        assert_eq!(packed[..64], [5; 64]);
+        assert_eq!(packed[64..128], [15; 64]);
+        assert_eq!(packed[128..used], [0, 100, 4]);
+    }
+
+    #[test]
     fn independently_checked_frames_with_a_partial_tail() -> io::Result<()> {
         let mut bytes = Vec::new();
         let mat = Material::new([Rook.of(White), Pawn.of(White), Rook.of(Black)]);
         let data = vec![7; FRAME + 3];
         encode(&data, mat, true, &mut bytes)?;
         let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-        assert_eq!((word(0), word(4), word(8)), (mat.id(), 1, bytes.len() - 12));
+        assert_eq!((word(0), word(4), word(8)), (mat.id(), 2, bytes.len() - 12));
         let (a, b, end) = (12 + word(12), 12 + word(16), 12 + word(20));
         assert_eq!((a, end), (24, bytes.len()));
-        assert_eq!(zstd::bulk::decompress(&bytes[a..b], FRAME)?, data[..FRAME]);
+        assert_eq!(zstd::bulk::decompress(&bytes[a..b], FRAME)?, vec![3; FRAME]);
         let tail = zstd::bulk::decompress(&bytes[b..end], FRAME)?;
-        assert_eq!(&tail[..3], &data[FRAME..]);
-        assert!(tail[3..].iter().all(|&v| v == 0));
+        assert_eq!(tail, [3; 3]);
         bytes[b - 1] ^= 1;
         assert!(zstd::bulk::decompress(&bytes[a..b], FRAME).is_err());
         assert_eq!(zstd::bulk::decompress(&bytes[b..end], FRAME)?, tail);
