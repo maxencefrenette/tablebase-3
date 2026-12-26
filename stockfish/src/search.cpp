@@ -645,8 +645,8 @@ Value Search::Worker::search(
             TB::ProbeState err;
             TB::WDLScore   wdl = Tablebases::probe_wdl(pos, &err);
 
-            // Force check of time on the next occasion
-            if (is_mainthread())
+            // Coverage-only misses must not change the node stopping point.
+            if (is_mainthread() && piecesCount <= Tablebases::MaxCardinality)
                 main_manager()->callsCnt = 0;
 
             if (err != TB::ProbeState::FAIL)

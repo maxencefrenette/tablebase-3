@@ -68,11 +68,12 @@ namespace {
 extern "C" {
 using Tb3Probe = int(Bitboard white, Bitboard black, Bitboard pawn, Bitboard knight,
                      Bitboard bishop, Bitboard rook, Bitboard queen, Bitboard king, int turn, int ep);
-int      tb3_load(const char* path);
+int      tb3_load(const char* path, int* probeLimit);
 Tb3Probe tb3_probe_wdl;
 Tb3Probe tb3_probe_dtz;
 }
 bool useTb3 = false;
+int  tb3ProbeLimit = 0;
 
 int probe_tb3(const Position& pos, Tb3Probe probe) {
     return probe(pos.pieces(WHITE), pos.pieces(BLACK), pos.pieces(PAWN), pos.pieces(KNIGHT),
@@ -1366,9 +1367,9 @@ void Tablebases::init(const std::string& paths) {
     useTb3         = paths.rfind("tb3:", 0) == 0;
     if (useTb3)
     {
-        MaxCardinality = tb3_load(paths.c_str() + 4);
+        MaxCardinality = tb3_load(paths.c_str() + 4, &tb3ProbeLimit);
         useTb3         = MaxCardinality > 0;
-        sync_cout << "info string tb3 cardinality " << MaxCardinality << sync_endl;
+        sync_cout << "info string tb3 cardinality " << tb3ProbeLimit << sync_endl;
         return;
     }
 
@@ -1767,9 +1768,10 @@ Config Tablebases::rank_root_moves(const OptionsMap&  options,
 
     // Tables with fewer pieces than SyzygyProbeLimit are searched with
     // probeDepth == DEPTH_ZERO
-    if (config.cardinality > MaxCardinality)
+    const int limit = useTb3 ? tb3ProbeLimit : MaxCardinality;
+    if (config.cardinality > limit)
     {
-        config.cardinality = MaxCardinality;
+        config.cardinality = limit;
         config.probeDepth  = 0;
     }
 
@@ -1783,6 +1785,14 @@ Config Tablebases::rank_root_moves(const OptionsMap&  options,
             // DTZ tables are missing; try to rank moves using WDL tables
             dtz_available   = false;
             config.rootInTB = root_probe_wdl(pos, rootMoves, options["Syzygy50MoveRule"]);
+        }
+
+        // When every move captures, probing the children can succeed above
+        // the real limit. Record that missing root without changing search.
+        if (config.rootInTB && popcount(pos.pieces()) > MaxCardinality)
+        {
+            probe_tb3(pos, tb3_probe_wdl);
+            config.rootInTB = false;
         }
     }
 

@@ -12,24 +12,25 @@ use std::{
 
 static TABLE: RwLock<Option<Tablebase>> = RwLock::new(None);
 
-/// Return the probe ceiling, or zero on failure. The benchmark deliberately
-/// attempts unsupported classes so their misses can be indexed.
+/// Return the actual piece count, or zero on failure. Set the separate
+/// probe limit higher during benchmarks to index missing classes.
 ///
 /// # Safety
-/// The caller supplies a valid NUL-terminated path for the duration of the call.
+/// The caller supplies a valid NUL-terminated path and a writable limit.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tb3_load(path: *const c_char) -> i32 {
+pub unsafe extern "C" fn tb3_load(path: *const c_char, limit: &mut i32) -> i32 {
     let path = unsafe { CStr::from_ptr(path) };
     let table = path.to_str().ok().and_then(|s| Tablebase::load(s).ok());
     let count = table.as_ref().map_or(0, Tablebase::max_pieces);
     *TABLE.write().unwrap() = table;
     let mode = std::env::var("TB3_BENCHMARK").unwrap_or_default();
     crate::coverage::enable(mode == "trace");
-    if count > 0 && matches!(mode.as_str(), "trace" | "plain") {
+    *limit = if count > 0 && matches!(mode.as_str(), "trace" | "plain") {
         7
     } else {
         count as i32
-    }
+    };
+    count as i32
 }
 
 fn color(turn: i32) -> Option<Color> {

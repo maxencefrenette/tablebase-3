@@ -1003,6 +1003,30 @@ mod tests {
 
     #[test]
     #[ignore = "requires mise run benchmark-setup"]
+    fn coverage_cannot_rank_a_forced_capture_above_the_table_limit() -> Result<()> {
+        // Kxa2 is forced. Every child of this five-piece root is covered by
+        // four pieces, but Stockfish normally searches the root unaided.
+        let path = crate::workspace_root().join("data/4man.wdl");
+        let fen = "8/5pp1/8/8/8/8/r1k5/K7 w - - 0 1";
+        let pos = fen
+            .parse::<Fen>()?
+            .into_position::<Chess>(CastlingMode::Standard)?;
+        let search = |mode| -> Result<_> {
+            let mut engine = Engine::start(&default_binary(), Some(&path), mode)?;
+            let mv = engine.choose(&pos, &format!("position fen {fen}"), "go nodes 8192")?;
+            if mode == Mode::Trace {
+                assert!(engine.coverage()?.iter().any(|k| k == "w:KRPPvK"));
+            }
+            Ok((mv, engine.last_nodes, engine.last_hits))
+        };
+        let native = search(Mode::Native)?;
+        assert_eq!(native, search(Mode::Trace)?);
+        assert_eq!(native, search(Mode::Plain)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires mise run benchmark-setup"]
     fn trace_preserves_fixed_work_games() -> Result<()> {
         let path = crate::workspace_root().join("data/4man.wdl");
         let starts = select(
