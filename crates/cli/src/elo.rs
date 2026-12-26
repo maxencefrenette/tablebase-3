@@ -1,18 +1,19 @@
 //! Paired, color-reversed matches with and without tablebases.
 
-use crate::benchmark::sample;
+use crate::positions::material;
+
 use fastrand::Rng;
 use shakmaty::{
     CastlingMode, Chess,
     Color::{self, Black, White},
-    EnPassantMode, Move, Position,
-    Role::{Bishop, King, Knight, Pawn, Queen, Rook},
+    EnPassantMode, Move, Piece, Position,
+    Role::{Bishop, Knight, Pawn, Queen, Rook},
     fen::Fen,
     uci::UciMove,
 };
 use std::{
     error::Error,
-    fs::{self, File},
+    fs::File,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
@@ -26,16 +27,31 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const LOG_HEADER: &str =
-    "pair\tassisted\thalfpoints\tend\thits\tfirst_hit_men\traw_us\tassisted_us\tposition";
-const HELP: &str = "usage: tablebase-3 benchmark elo [--nodes 100] [--pairs 1000] [--seed 42]
-    [--pieces 5|6 | --book FILE] [--skip 0] [--jobs 1] [--log games.tsv]
-    [--engine stockfish/src/stockfish] [--tables FILE]
-Play both colors from each start. A book has one standard FEN or four-field
-EPD per line. Shuffle by seed, skip starts, then take pairs without replacement.
-Without a book each side has a king and the same random piece (P/N/B/R/Q).
-White has an extra pawn, as does Black with --pieces 6.
-Both sides use the same executable, 1 thread and a 4 MiB hash each.
-Only the assisted side loads the tablebase. The baseline runs with tables disabled.";
+    "pair\tassisted\thalfpoints\tend\thits\tfirst_hit_men\tbaseline_us\tassisted_us\tposition";
+const BOOK: &str = "books/UHO_endgames_4555_v2.epd.zip";
+const HELP: &str = "Usage: tablebase-3 benchmark [options]
+
+Measure endgame Elo on UHO_endgames_4555_v2. Play both colors with the
+same Stockfish executable, one thread and 4 MiB hash per side. The baseline
+uses no tables by default. Run mise run benchmark-setup once to get started.
+
+  --pairs N       Sample without replacement (default 2500).
+  --seed N        Shuffle seed (default 42).
+  --skip N        Skip shuffled positions after filtering (default 0).
+  --nodes N       Nodes per move (default 1000).
+  --jobs N        Concurrent pairs (default all available cores).
+  --table NAME    Keep starts with material that can reach NAME in either
+                  orientation, allowing captures and promotions.
+  --captures-only Exclude starts requiring promotions to reach NAME.
+  --count         Show eligibility without running games.
+  --engine FILE   Stockfish binary (default stockfish/src/stockfish).
+  --tables FILE   Candidate tablebase.
+  --baseline-tables FILE  Compare against an earlier version.
+  --log FILE      Write one TSV row per game.
+  --verbose       Include probe counts, timing, nodes and pair histogram.
+
+Filtering selects starting positions. All loaded tables remain active.
+Use benchmark-speed for random probe timing.";
 
 struct Engine {
     child: Child,
@@ -174,29 +190,12 @@ impl Engine {
     }
 }
 
-fn starting_position(rng: &mut Rng, count: usize) -> Chess {
-    let role = [Pawn, Knight, Bishop, Rook, Queen][rng.usize(..5)];
-    let pieces = [
-        King.of(White),
-        King.of(Black),
-        role.of(White),
-        role.of(Black),
-        Pawn.of(White),
-        Pawn.of(Black),
-    ];
-    loop {
-        let pos = sample(rng, &pieces[..count]);
-        if !pos.is_game_over() {
-            return pos;
-        }
-    }
-}
-
 struct Game {
     points: usize, // half-points for the assisted side
     termination: &'static str,
     history: String,
     hits: u64,
+    control_hits: u64,
     first_hit: Option<usize>,
     micros: [u128; 2],
     plies: [u64; 2],
@@ -211,6 +210,7 @@ fn play(engines: &mut [Engine; 2], mut pos: Chess, assisted: Color, nodes: u64) 
     }
     let before = engines.each_ref().map(|e| (e.elapsed, e.plies, e.nodes));
     let hits = engines[1].total_hits;
+    let control_hits = engines[0].total_hits;
     let interior = engines[1].interior_hits;
     let mut first_hit = None;
     let mut history = format!(
@@ -252,6 +252,7 @@ fn play(engines: &mut [Engine; 2], mut pos: Chess, assisted: Color, nodes: u64) 
         history,
         first_hit,
         hits: engines[1].total_hits - hits,
+        control_hits: engines[0].total_hits - control_hits,
         interior: engines[1].interior_hits - interior,
         micros: std::array::from_fn(|i| (engines[i].elapsed - before[i].0).as_micros()),
         plies: std::array::from_fn(|i| engines[i].plies - before[i].1),
@@ -263,242 +264,365 @@ fn elo(score: f64) -> f64 {
     400.0 * (score / (1.0 - score)).log10()
 }
 
-fn report(results: [usize; 3], pairs: &[usize]) {
+fn report(results: [usize; 3], pairs: &[usize], verbose: bool) {
     let score = pairs.iter().sum::<usize>() as f64 / (4 * pairs.len()) as f64;
     let [losses, draws, wins] = results;
-    println!(
-        "Assisted W/D/L {wins}/{draws}/{losses} | score {:.2}% | Elo {:+.1}",
-        score * 100.0,
-        elo(score)
-    );
-    let mut histogram = [0usize; 5];
-    for &p in pairs {
-        histogram[p] += 1;
+    if verbose {
+        let mut histogram = [0usize; 5];
+        for &p in pairs {
+            histogram[p] += 1;
+        }
+        println!("Pair counts for 0, 0.5, 1, 1.5, 2 points {histogram:?}");
     }
-    println!("Pair counts for 0, 0.5, 1, 1.5, 2 points {histogram:?}");
-    interval(pairs);
+    println!(
+        "Candidate W/D/L {wins}/{draws}/{losses} | score {:.2}%",
+        score * 100.0
+    );
+    let ci = match interval(pairs) {
+        Some([lo, hi]) => format!("95% paired bootstrap CI [{:+.1}, {:+.1}]", elo(lo), elo(hi)),
+        None => "CI unavailable (no variation between pairs)".to_owned(),
+    };
+    println!("Endgame Elo {:+.1} | {ci}", elo(score));
 }
 
 // Resample whole openings so the two colors stay paired.
-fn interval(pairs: &[usize]) {
+fn interval(pairs: &[usize]) -> Option<[f64; 2]> {
     if pairs.iter().all(|&p| p == pairs[0]) {
-        println!("No variation between pairs. Confidence interval unavailable.");
-        return;
+        return None;
     }
     let mut rng = Rng::with_seed(123);
-    let mut ratings = Vec::with_capacity(10000);
-    let rating = |s: usize| elo(s as f64 / (4 * pairs.len()) as f64);
+    let mut sums = Vec::with_capacity(10000);
     for _ in 0..10000 {
-        let score = (0..pairs.len())
-            .map(|_| pairs[rng.usize(..pairs.len())])
-            .sum();
-        ratings.push(rating(score));
+        sums.push(
+            (0..pairs.len())
+                .map(|_| pairs[rng.usize(..pairs.len())])
+                .sum::<usize>(),
+        );
     }
-    ratings.sort_unstable_by(f64::total_cmp);
-    println!(
-        "95% paired bootstrap interval [{:+.1}, {:+.1}] Elo",
-        ratings[250], ratings[9749]
-    );
+    sums.sort_unstable();
+    Some([250, 9749].map(|i| sums[i] as f64 / (4 * pairs.len()) as f64))
 }
 
 fn default_binary() -> PathBuf {
     crate::workspace_root().join("stockfish/src/stockfish")
 }
 
-fn starts(
-    book: Option<&str>,
-    pieces: usize,
-    seed: u64,
-    skip: usize,
-    pairs: usize,
-) -> Result<Vec<Chess>> {
-    let mut rng = Rng::with_seed(seed);
-    if let Some(path) = book {
-        let contents = fs::read_to_string(path)?;
-        let mut lines: Vec<_> = contents
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-        if skip.saturating_add(pairs) > lines.len() {
-            return Err(format!(
-                "requested {pairs} pairs after skipping {skip}, book has {} starts",
-                lines.len()
-            )
-            .into());
-        }
-        rng.shuffle(&mut lines);
-        lines[skip..skip + pairs]
-            .iter()
-            .map(|line| {
-                let pos = line
-                    .parse::<Fen>()?
-                    .into_position::<Chess>(CastlingMode::Standard)?;
-                if pos.is_game_over() || pos.halfmoves() >= 100 {
-                    return Err(format!("finished game in book: {line}").into());
-                }
-                Ok(pos)
-            })
-            .collect()
-    } else {
-        Ok(
-            std::iter::repeat_with(|| starting_position(&mut rng, pieces))
-                .skip(skip)
-                .take(pairs)
-                .collect(),
+// Necessary material condition, independent of either engine's choices.
+// Each missing non-pawn costs one promotion in addition to pawns retained.
+fn reachable(pos: &Chess, target: &[Piece], captures_only: bool) -> bool {
+    [White, Black].into_iter().any(|first| {
+        [White, Black].into_iter().all(|side| {
+            let color = if side == White { first } else { !first };
+            let have = |role: shakmaty::Role| pos.board().by_piece(role.of(color)).count();
+            let need =
+                |role: shakmaty::Role| target.iter().filter(|&&p| p == role.of(side)).count();
+            let promotions: usize = [Knight, Bishop, Rook, Queen]
+                .into_iter()
+                .map(|role| need(role).saturating_sub(have(role)))
+                .sum();
+            (!captures_only || promotions == 0) && have(Pawn) >= need(Pawn) + promotions
+        })
+    })
+}
+
+fn read_book(path: &Path, target: Option<&[Piece]>, captures_only: bool) -> Result<Vec<Chess>> {
+    if !path.is_file() {
+        return Err(format!("missing {}, run mise run benchmark-setup", path.display()).into());
+    }
+    let out = Command::new("unzip").arg("-p").arg(path).output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "cannot extract {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
         )
+        .into());
+    }
+    let mut positions = Vec::new();
+    for line in std::str::from_utf8(&out.stdout)?
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pos = line
+            .parse::<Fen>()?
+            .into_position::<Chess>(CastlingMode::Standard)?;
+        if pos.is_game_over() || pos.halfmoves() >= 100 {
+            return Err(format!("finished game in book: {line}").into());
+        }
+        if target.is_none_or(|t| reachable(&pos, t, captures_only)) {
+            positions.push(pos);
+        }
+    }
+    Ok(positions)
+}
+
+fn select(mut positions: Vec<Chess>, seed: u64, skip: usize, pairs: usize) -> Result<Vec<Chess>> {
+    if skip.saturating_add(pairs) > positions.len() {
+        return Err(format!(
+            "requested {pairs} pairs after skipping {skip}, only {} eligible starts",
+            positions.len()
+        )
+        .into());
+    }
+    Rng::with_seed(seed).shuffle(&mut positions);
+    Ok(positions.into_iter().skip(skip).take(pairs).collect())
+}
+
+struct Match<'a> {
+    binary: &'a Path,
+    jobs: usize,
+    baseline: Option<&'a Path>,
+    table: &'a Path,
+    cardinality: usize,
+}
+
+impl Match<'_> {
+    fn run(
+        &self,
+        starts: &[Chess],
+        nodes: u64,
+        mut collect: impl FnMut(usize, [Game; 2]) -> Result<()>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let pairs = starts.len();
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = mpsc::channel();
+            for _ in 0..self.jobs.min(pairs) {
+                let tx = tx.clone();
+                let next = &next;
+                scope.spawn(move || {
+                    let worker = || -> Result<()> {
+                        let mut engines = [
+                            Engine::start(self.binary, self.baseline)?,
+                            Engine::start(self.binary, Some(self.table))?,
+                        ];
+                        if engines[1].cardinality != self.cardinality {
+                            return Err("engine loaded an unexpected tablebase size".into());
+                        }
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(pos) = starts.get(i) else {
+                                return Ok(());
+                            };
+                            let output = [
+                                play(&mut engines, pos.clone(), White, nodes)?,
+                                play(&mut engines, pos.clone(), Black, nodes)?,
+                            ];
+                            if tx.send(Ok((i, output))).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    };
+                    if let Err(err) = worker() {
+                        let _ = tx.send(Err(err.to_string()));
+                    }
+                });
+            }
+            drop(tx);
+            for complete in 1..=pairs {
+                let (i, output) = rx.recv()??;
+                collect(i, output)?;
+                if complete % 100 == 0 {
+                    eprintln!(
+                        "{complete}/{pairs} starts complete in {:.1}s",
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+            }
+            Ok(())
+        })
     }
 }
 
 pub fn run(args: &[String], path: &Path) -> Result<()> {
-    let (mut nodes, mut pairs, mut seed) = (100u64, 1000usize, 42u64);
-    let (mut skip, mut jobs) = (0usize, 1usize);
-    let (mut book, mut log, mut pieces) = (None, None, None);
+    let started = Instant::now();
+    let (mut nodes, mut pairs, mut seed, mut skip) = (1000u64, 2500usize, 42u64, 0usize);
+    let mut jobs = thread::available_parallelism().map_or(1, usize::from);
     let mut binary = default_binary();
-    let mut table = path.to_path_buf();
+    let (mut table, mut baseline, mut log, mut filter) = (path, None, None, None);
+    let (mut count, mut captures_only, mut verbose) = (false, false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--pieces" => pieces = Some(args.next().ok_or(HELP)?.parse::<usize>()?),
             "--nodes" => nodes = args.next().ok_or(HELP)?.parse()?,
             "--pairs" => pairs = args.next().ok_or(HELP)?.parse()?,
             "--seed" => seed = args.next().ok_or(HELP)?.parse()?,
-            "--book" => book = Some(args.next().ok_or(HELP)?.as_str()),
             "--skip" => skip = args.next().ok_or(HELP)?.parse()?,
             "--jobs" => jobs = args.next().ok_or(HELP)?.parse()?,
-            "--log" => log = Some(args.next().ok_or(HELP)?),
             "--engine" => binary = args.next().ok_or(HELP)?.into(),
-            "--tables" => table = args.next().ok_or(HELP)?.into(),
+            "--verbose" => verbose = true,
+            "--captures-only" => captures_only = true,
+            "--count" => count = true,
+            "--table" => filter = Some(args.next().ok_or(HELP)?.as_str()),
+            "--baseline-tables" => baseline = Some(Path::new(args.next().ok_or(HELP)?)),
+            "--log" => log = Some(args.next().ok_or(HELP)?),
+            "--tables" => table = Path::new(args.next().ok_or(HELP)?),
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
             }
-            _ => return Err(HELP.into()),
+            "--dtz" | "--probes" => return Err(format!("use benchmark-speed for {arg}").into()),
+            _ => return Err(format!("unknown option {arg}, see benchmark --help").into()),
         }
     }
-    if nodes == 0 || pairs == 0 || jobs == 0 {
-        return Err("nodes, pairs and jobs must be positive".into());
+    if nodes == 0 || jobs == 0 || pairs == 0 {
+        return Err("nodes, jobs and pairs must be positive".into());
     }
-    if !matches!(pieces, None | Some(5 | 6)) || (pieces.is_some() && book.is_some()) {
-        return Err(HELP.into());
+    if captures_only && filter.is_none() {
+        return Err("--captures-only requires --table".into());
+    }
+    let target = filter.map(material).transpose()?;
+    let source = crate::workspace_root().join(BOOK);
+    let positions = read_book(&source, target.as_deref(), captures_only)?;
+    println!(
+        "{BOOK} | {} eligible starts | {}{}",
+        positions.len(),
+        filter.unwrap_or("all material"),
+        if captures_only {
+            " (captures only)"
+        } else {
+            ""
+        }
+    );
+    if count {
+        return Ok(());
+    }
+    let starts = select(positions, seed, skip, pairs)?;
+    if !table.is_file() {
+        return Err(format!(
+            "missing tables at {}, run generate or supply --tables",
+            table.display()
+        )
+        .into());
     }
     let table = table.canonicalize()?;
     let bytes = table.metadata()?.len();
     let cardinality = tablebase_probe::Tablebase::load(&table)?.max_pieces();
-    let pieces = pieces.unwrap_or(5);
-    let starts = starts(book, pieces, seed, skip, pairs)?;
+
+    let baseline = baseline.map(Path::canonicalize).transpose()?;
+    let control = baseline
+        .as_ref()
+        .map_or_else(|| "disabled".to_string(), |p| p.display().to_string());
+    if let Some(name) = filter
+        && name.len() - 1 > cardinality
+    {
+        return Err(format!("{name} exceeds the {cardinality}-piece candidate database. Use --count to inspect eligibility.").into());
+    }
+    if let Some(file) = log
+        && let Ok(file) = Path::new(file).canonicalize()
+        && (file == table
+            || Some(&file) == baseline.as_ref()
+            || file == source.canonicalize()?
+            || file == binary.canonicalize()?)
+    {
+        return Err("--log cannot overwrite a benchmark input".into());
+    }
     let mut log = log.map(File::create).transpose()?;
     if let Some(f) = &mut log {
         writeln!(f, "{LOG_HEADER}")?;
     }
-    let source = book.map_or_else(|| format!("{pieces}-man starts"), str::to_owned);
-    println!("{pairs} pairs | {nodes} nodes/move | seed {seed} | skip {skip} | {source}");
     println!(
-        "{} | 1 thread, 4 MiB hash each | baseline tables disabled | assisted tables {} ({bytes} bytes, up to {cardinality} pieces)",
-        binary.display(),
+        "{pairs} pairs | {nodes} nodes/move | seed {seed} | skip {skip} | jobs {}",
+        jobs.min(pairs)
+    );
+    println!(
+        "Candidate {} (up to {cardinality} pieces) | baseline tables {control}",
         table.display()
     );
-    let start = Instant::now();
+    if verbose {
+        println!("{} | 1 thread, 4 MiB hash each", binary.display());
+    }
     let mut results = [0; 3];
     let mut scores = vec![0; pairs];
     let (mut hits, mut games_hit, mut interior) = (0, 0, 0);
+    let mut control_hits = 0;
     let mut searched = [0u64; 2];
     let (mut micros, mut plies) = ([0u128; 2], [0u64; 2]);
-    let next = AtomicUsize::new(0);
-    thread::scope(|scope| -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        for _ in 0..jobs.min(pairs) {
-            let tx = tx.clone();
-            let (binary, table, starts, next) = (&binary, &table, &starts, &next);
-            scope.spawn(move || {
-                let worker = || -> Result<()> {
-                    let mut engines = [
-                        Engine::start(binary, None)?,
-                        Engine::start(binary, Some(table))?,
-                    ];
-                    if engines[1].cardinality != cardinality {
-                        return Err("engine loaded an unexpected tablebase size".into());
-                    }
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(pos) = starts.get(i) else {
-                            return Ok(());
-                        };
-                        let games = [
-                            play(&mut engines, pos.clone(), White, nodes)?,
-                            play(&mut engines, pos.clone(), Black, nodes)?,
-                        ];
-                        if tx.send(Ok((i, games))).is_err() {
-                            return Ok(());
-                        }
-                    }
-                };
-                if let Err(err) = worker() {
-                    let _ = tx.send(Err(err.to_string()));
-                }
-            });
-        }
-        drop(tx);
-        for complete in 1..=pairs {
-            let (i, games) = rx.recv()??;
-            for (color, g) in ["w", "b"].into_iter().zip(games) {
-                results[g.points] += 1;
-                scores[i] += g.points;
-                hits += g.hits;
-                interior += g.interior;
-                games_hit += usize::from(g.hits != 0);
-                for j in 0..2 {
-                    micros[j] += g.micros[j];
-                    plies[j] += g.plies[j];
-                    searched[j] += g.nodes[j];
-                }
-                if let Some(f) = &mut log {
-                    writeln!(
-                        f,
-                        "{}\t{color}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                        i + skip,
-                        g.points,
-                        g.termination,
-                        g.hits,
-                        g.first_hit.unwrap_or(0),
-                        g.micros[0],
-                        g.micros[1],
-                        g.history
-                    )?;
-                }
+    Match {
+        binary: &binary,
+        jobs,
+        baseline: baseline.as_deref(),
+        table: &table,
+        cardinality,
+    }
+    .run(&starts, nodes, |i, games| {
+        for (color, g) in ["w", "b"].into_iter().zip(games) {
+            results[g.points] += 1;
+            scores[i] += g.points;
+            hits += g.hits;
+            control_hits += g.control_hits;
+            interior += g.interior;
+            games_hit += usize::from(g.hits != 0);
+            for j in 0..2 {
+                micros[j] += g.micros[j];
+                plies[j] += g.plies[j];
+                searched[j] += g.nodes[j];
             }
-            if complete % 100 == 0 {
-                eprintln!(
-                    "{complete}/{pairs} pairs complete in {:.1}s",
-                    start.elapsed().as_secs_f64()
-                );
+            if let Some(f) = &mut log {
+                writeln!(
+                    f,
+                    "{}\t{color}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    i + skip,
+                    g.points,
+                    g.termination,
+                    g.hits,
+                    g.first_hit.unwrap_or(0),
+                    g.micros[0],
+                    g.micros[1],
+                    g.history
+                )?;
             }
         }
         Ok(())
     })?;
+    if verbose {
+        println!(
+            "UCI tbhits {hits} candidate, {control_hits} baseline | {interior} hits above {cardinality} pieces | {games_hit}/{} games with hits",
+            2 * pairs
+        );
+        let avg = |i: usize| micros[i] as f64 / plies[i] as f64;
+        println!(
+            "Mean elapsed per move (incl. UCI) {:.1} us baseline, {:.1} us candidate",
+            avg(0),
+            avg(1)
+        );
+        println!(
+            "Mean reported nodes per move {:.1} baseline, {:.1} candidate",
+            searched[0] as f64 / plies[0] as f64,
+            searched[1] as f64 / plies[1] as f64
+        );
+    }
+    report(results, &scores, verbose);
     println!(
-        "UCI tbhits {hits} assisted, 0 control | {interior} hits above {cardinality} pieces | {games_hit}/{} games with hits",
-        2 * pairs
+        "Database {bytes} bytes | elapsed {:.2}s",
+        started.elapsed().as_secs_f64()
     );
-    let avg = |i: usize| micros[i] as f64 / plies[i] as f64;
-    println!(
-        "Mean elapsed per move (incl. UCI) {:.1} us raw, {:.1} us assisted",
-        avg(0),
-        avg(1)
-    );
-    println!(
-        "Mean reported nodes per move {:.1} raw, {:.1} assisted",
-        searched[0] as f64 / plies[0] as f64,
-        searched[1] as f64 / plies[1] as f64
-    );
-    report(results, &scores);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::positions::sample;
     use shakmaty::CastlingMode;
+
+    #[test]
+    fn material_and_promotions() -> Result<()> {
+        let target = material("KRPPvKRP")?;
+        let fits = |name: &str, captures_only| {
+            let pos = crate::positions::sample(&mut Rng::with_seed(17), &material(name).unwrap());
+            reachable(&pos, &target, captures_only)
+        };
+        assert!(fits("KRPvKQRPP", true)); // swapped colors and extra queen
+        assert!(!fits("KRPvKRP", false));
+        assert!(fits("KPPPvKRP", false));
+        assert!(!fits("KPPPvKRP", true));
+        assert!(!fits("KPPvKRP", false)); // can't promote a required pawn
+        assert!(!fits("KRRPPPPvKP", false)); // can't transfer a rook
+        Ok(())
+    }
 
     #[test]
     fn elo_scale() {
@@ -509,18 +633,16 @@ mod tests {
 
     #[test]
     fn book_splits_are_reproducible_and_disjoint() -> Result<()> {
-        let file = std::env::temp_dir().join(format!("tb3-book-{}.epd", std::process::id()));
-        fs::write(
-            &file,
-            "8/1p6/8/8/8/7K/8/k7 w - -  \n8/2p5/8/8/8/7K/8/k7 b - - 0 2\n8/3p4/8/8/8/7K/8/k7 w - -\n",
-        )?;
-        let book = file.to_str();
-        let all = starts(book, 5, 42, 0, 3)?;
-        assert_eq!(all[..1], starts(book, 5, 42, 0, 1)?);
-        assert_eq!(all[1..], starts(book, 5, 42, 1, 2)?);
+        let mut rng = Rng::with_seed(123);
+        let positions: Vec<_> = (0..3)
+            .map(|_| sample(&mut rng, &material("KQvK").unwrap()))
+            .collect();
+        let starts = |skip, pairs| select(positions.clone(), 42, skip, pairs);
+        let all = starts(0, 3)?;
+        assert_eq!(all[..1], starts(0, 1)?);
+        assert_eq!(all[1..], starts(1, 2)?);
         assert!(!all[1..].contains(&all[0]));
-        assert!(starts(book, 5, 42, 2, 2).is_err());
-        fs::remove_file(file)?;
+        assert!(starts(2, 2).is_err());
         Ok(())
     }
 

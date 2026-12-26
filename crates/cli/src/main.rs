@@ -1,5 +1,6 @@
-mod benchmark;
 mod elo;
+mod positions;
+mod speed;
 
 use shakmaty::{CastlingMode, Chess, fen::Fen};
 use std::{env, error::Error, fs, path::Path};
@@ -74,7 +75,14 @@ fn workspace_root() -> &'static Path {
 }
 
 fn main() -> Result<()> {
-    const HELP: &str = "usage: tablebase-3 generate | probe [--dtz] <FEN> | benchmark [--table KQvKR] [--probes N] | benchmark elo --help";
+    const HELP: &str = "Usage: tablebase-3 <command> [options]
+
+  generate           Generate native tables in data/
+  probe              Look up WDL or DTZ for a FEN
+  benchmark          Measure Elo in paired Stockfish games
+  benchmark-speed    Measure random WDL or DTZ probe throughput
+
+Run tablebase-3 benchmark --help for match options.";
     let dir = workspace_root().join("data");
     let file = if dir.join("4man.wdl").exists() {
         dir.join("4man.wdl")
@@ -85,8 +93,8 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [cmd] if cmd == "generate" => generate(&dir),
         [cmd, rest @ ..] if cmd == "probe" => probe(rest, &file),
-        [cmd, mode, rest @ ..] if cmd == "benchmark" && mode == "elo" => elo::run(rest, &file),
-        [cmd, rest @ ..] if cmd == "benchmark" => benchmark::run(rest, &file),
+        [cmd, rest @ ..] if cmd == "benchmark" => elo::run(rest, &file),
+        [cmd, rest @ ..] if cmd == "benchmark-speed" => speed::run(rest, &file),
         [cmd] if cmd == "-h" || cmd == "--help" => {
             println!("{HELP}");
             Ok(())

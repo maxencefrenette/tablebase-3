@@ -8,10 +8,14 @@ cargo build --release -p tablebase-probe
 make -C stockfish/src -j4 build ARCH=native EXTRALDFLAGS=../../target/release/libtablebase_probe.a
 """
 
-[tasks.elo-book]
-description = "Extract the Lichess opening book from the Stockfish books submodule"
+[tasks.benchmark-setup]
+description = "Build Stockfish and verify the UHO endgame book"
+depends = ["stockfish"]
 run = """
 git submodule update --init -- books
-mkdir -p target/elo
-unzip -oq books/popularpos_lichess_v3.epd.zip popularpos_lichess_v3.epd -d target/elo
+cargo build --release -p tablebase-3
+if [ ! -f data/4man.wdl ] && [ ! -f data/3man.wdl ]; then
+    target/release/tablebase-3 generate
+fi
+target/release/tablebase-3 benchmark --count
 """
