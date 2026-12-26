@@ -1,4 +1,15 @@
-//! Stockfish 17 bridge. Piece, color, and square codes follow src/types.h.
+//! Stockfish C ABI. See `include/tablebase_probe.h` for the C declarations.
+//!
+//! Load once with [`tb3_load`]. After ranking each root, call [`tb3_probe_limit`]
+//! to bound interior probes for that search. Workers can probe concurrently.
+//! The probe functions themselves always answer directly when data is available.
+//!
+//! Both probes take legal positions without castling rights. White and black
+//! occupancy masks must be disjoint and match the six piece masks, each of
+//! which includes both colors. Bit 0 is a1 and bit 63 is h8. Pass 0 for White
+//! to move or 1 for Black, and the en passant target square or 64 for none.
+//! The caller handles repetition and the live halfmove clock.
+pub use crate::coverage::tb3_coverage;
 use crate::{Tablebase, Wdl, probe_kpk};
 use shakmaty::{
     Bitboard, Board, ByColor, ByRole, CastlingMode, Chess,
@@ -12,11 +23,17 @@ use std::{
 
 static TABLE: RwLock<Option<Tablebase>> = RwLock::new(None);
 
-/// Return the actual piece count, or zero on failure. Set the separate
-/// probe limit higher during benchmarks to index missing classes.
+/// Replace the process-wide table between searches and clear recorded coverage.
+///
+/// Returns the largest supported piece count, including kings. Writes the
+/// same count to `limit` unless `TB3_BENCHMARK` is `trace` or `plain`. Both
+/// modes request up to seven pieces, and only `trace` records attempts.
+/// Failure unloads the previous table and sets both counts to zero.
 ///
 /// # Safety
-/// The caller supplies a valid NUL-terminated path and a writable limit.
+/// `path` must point to a readable NUL-terminated UTF-8 string and `limit`
+/// to an exclusively writable, aligned 32-bit integer for the call. Keep
+/// the mapped file immutable while loaded. Replace it by atomic rename.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tb3_load(path: *const c_char, limit: &mut i32) -> i32 {
     let path = unsafe { CStr::from_ptr(path) };
@@ -31,6 +48,18 @@ pub unsafe extern "C" fn tb3_load(path: *const c_char, limit: &mut i32) -> i32 {
         count as i32
     };
     count as i32
+}
+
+/// Return the maximum piece count to probe inside this search.
+///
+/// `root_pieces` counts both kings and all other pieces on the actual board.
+/// `limit` is the engine's remaining ceiling after applying its settings,
+/// the limit from [`tb3_load`] and root move ranking. Zero disables probing.
+/// Keep cheap tables active throughout, but only decompress five-piece
+/// positions within two captures of the root.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb3_probe_limit(root_pieces: i32, limit: i32) -> i32 {
+    if root_pieces > 7 { limit.min(4) } else { limit }
 }
 
 fn color(turn: i32) -> Option<Color> {
@@ -141,7 +170,9 @@ impl Tablebase {
     }
 }
 
-// Both C probes reserve i32::MAX for a miss. Zero is a known draw.
+/// Probe the side-to-move outcome at a reset halfmove clock.
+/// Returns +2 for a win, 0 for a draw, −2 for a loss, or [`i32::MAX`] on a miss.
+/// See the [module documentation](self) for bitboard and square conventions.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb3_probe_wdl(
     white: u64,
@@ -173,6 +204,11 @@ pub extern "C" fn tb3_probe_wdl(
     }
 }
 
+/// Probe signed plies to a pawn move, capture or checkmate.
+/// Positive favors the side to move, negative favors the opponent, and zero
+/// denotes a draw. Checkmate returns −1. A distance can be missing even when
+/// [`tb3_probe_wdl`] succeeds. Missing distances return [`i32::MAX`].
+/// See the [module documentation](self) for bitboard and square conventions.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb3_probe_dtz(
     white: u64,
@@ -198,4 +234,18 @@ pub extern "C" fn tb3_probe_dtz(
         white, black, pawn, knight, bishop, rook, queen, king, turn, ep,
     )
     .unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tb3_probe_limit;
+
+    #[test]
+    fn search_limit_respects_the_engine_and_trace_ceiling() {
+        for limit in [0, 3, 4, 5, 7] {
+            assert_eq!(tb3_probe_limit(7, limit), limit);
+            assert_eq!(tb3_probe_limit(8, limit), limit.min(4));
+            assert_eq!(tb3_probe_limit(32, limit), limit.min(4));
+        }
+    }
 }

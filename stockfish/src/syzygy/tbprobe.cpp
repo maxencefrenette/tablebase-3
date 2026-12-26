@@ -44,6 +44,7 @@
 #include "../search.h"
 #include "../types.h"
 #include "../ucioption.h"
+#include "../../../crates/probe/include/tablebase_probe.h"
 
 #ifndef _WIN32
     #include <fcntl.h>
@@ -65,13 +66,6 @@ namespace Stockfish {
 
 namespace {
 
-extern "C" {
-using Tb3Probe = int(Bitboard white, Bitboard black, Bitboard pawn, Bitboard knight,
-                     Bitboard bishop, Bitboard rook, Bitboard queen, Bitboard king, int turn, int ep);
-int      tb3_load(const char* path, int* probeLimit);
-Tb3Probe tb3_probe_wdl;
-Tb3Probe tb3_probe_dtz;
-}
 bool useTb3 = false;
 int  tb3ProbeLimit = 0;
 
@@ -1814,10 +1808,8 @@ Config Tablebases::rank_root_moves(const OptionsMap&  options,
             m.tbRank = 0;
     }
 
-    // Keep the smaller tables live throughout search. Probe compressed
-    // five-piece blocks within two captures of the root.
-    if (useTb3 && popcount(pos.pieces()) > 7)
-        config.cardinality = std::min(config.cardinality, 4);
+    if (useTb3)
+        config.cardinality = tb3_probe_limit(popcount(pos.pieces()), config.cardinality);
 
     return config;
 }

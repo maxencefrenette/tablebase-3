@@ -15,7 +15,7 @@ use std::{
 mod coverage;
 pub use coverage::material_name;
 mod distance;
-mod ffi;
+pub mod ffi;
 pub mod five;
 pub mod four;
 mod kpk;

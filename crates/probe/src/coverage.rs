@@ -105,7 +105,10 @@ pub(super) fn promotions() {
     }
 }
 
-// Called on the UCI thread after the worker has finished searching.
+/// Print one `tb3coverage` line to stdout and clear the process-wide trace.
+/// Call after search workers stop. Space-separated material keys use `w:` for
+/// WDL, `d:` for DTZ and `i:` for internal WDL dependencies. Attempts include
+/// misses. An empty trace prints only the command name.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb3_coverage() {
     let mut out = std::io::stdout().lock();

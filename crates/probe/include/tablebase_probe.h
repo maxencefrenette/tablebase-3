@@ -1,0 +1,48 @@
+#ifndef TABLEBASE_PROBE_H
+#define TABLEBASE_PROBE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Call between searches with a NUL-terminated UTF-8 path and a writable limit.
+// Replaces the process-wide table. Returns its piece count (including kings)
+// and writes the maximum piece count to request. Failure unloads the table
+// and sets both values to zero. Keep mapped files immutable while loaded.
+// TB3_BENCHMARK=trace requests up to seven pieces to record misses. The
+// value "plain" requests the same range without recording.
+int32_t tb3_load(const char* path, int32_t* limit);
+
+// Call once per search after ranking root moves. Pass the root piece count
+// and the remaining request limit. Returns a limit for interior WDL probes
+// that never exceeds the input. Zero keeps probing disabled.
+int32_t tb3_probe_limit(int32_t root_pieces, int32_t limit);
+
+// Concurrent probes take legal positions without castling rights. White and
+// black are disjoint occupancy masks. Each piece mask includes both colors.
+// Bits run from a1 (0) through h8 (63). Turn is 0 for White or 1 for Black.
+// Use the en passant target square for ep, or 64 if absent. The caller
+// handles repetition and the live halfmove clock. Both probes return
+// INT32_MAX for an unavailable answer. Zero always means a known draw.
+typedef int32_t Tb3Probe(uint64_t white, uint64_t black, uint64_t pawn,
+                         uint64_t knight, uint64_t bishop, uint64_t rook,
+                         uint64_t queen, uint64_t king, int32_t turn, int32_t ep);
+
+// Side-to-move outcome at a reset halfmove clock, +2 win, 0 draw, -2 loss.
+Tb3Probe tb3_probe_wdl;
+
+// Signed plies to a capture, pawn move or mate. Positive favors the mover.
+// Checkmate returns -1. A known WDL does not guarantee a distance.
+Tb3Probe tb3_probe_dtz;
+
+// After the workers stop, print "tb3coverage" and clear recorded material
+// keys. The line contains space-separated w: (WDL), d: (DTZ) and i:
+// (internal WDL) keys, including attempted lookups that missed.
+void tb3_coverage(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

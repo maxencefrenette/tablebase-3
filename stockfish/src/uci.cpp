@@ -37,7 +37,7 @@
 #include "types.h"
 #include "ucioption.h"
 
-extern "C" void tb3_coverage();
+#include "../../crates/probe/include/tablebase_probe.h"
 
 namespace Stockfish {
 

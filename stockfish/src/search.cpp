@@ -1895,11 +1895,6 @@ void syzygy_extend_pv(const OptionsMap&         options,
                       RootMove&                 rootMove,
                       Value&                    v) {
 
-    // Keep the search PV. Building an illustrative line to mate can cost
-    // several complete move budgets at fast time controls.
-    if (std::string(options["SyzygyPath"]).compare(0, 4, "tb3:") == 0)
-        return;
-
     auto t_start      = std::chrono::steady_clock::now();
     int  moveOverhead = int(options["Move Overhead"]);
 
