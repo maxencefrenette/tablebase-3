@@ -130,9 +130,98 @@ pub(super) fn summary(games: &[&Game], reference: &[&Game], verbose: bool, cardi
     }
 }
 
+// A control variate for timed screens only. Until the first relevant
+// lookup the arms must have the same policy. Thus the previous move's
+// prediction has the same expectation in each arm. If the table was never
+// consulted, the whole game precedes treatment and contributes zero.
+fn residual(g: &Game) -> f64 {
+    g.prior.map_or(0., |p| g.points as f64 - 1. - p)
+}
+
+fn adjusted(games: &[&Game], reference: &[&Game], source_pairs: usize) -> (f64, Option<f64>) {
+    assert!(games.len().is_multiple_of(2) && games.len() / 2 <= source_pairs);
+    assert!(reference.is_empty() || games.len() == reference.len());
+    // Near an even score, dElo/dScore = 1600 / ln(10). Each pair has four
+    // half-points. All untested pairs are assumed to have zero effect.
+    let pair = |g: &[&Game]| residual(g[0]) + residual(g[1]);
+    let effects: Vec<_> = games
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let old = if reference.is_empty() {
+                0.
+            } else {
+                pair(&reference[2 * i..])
+            };
+            (pair(g) - old) * 400. / std::f64::consts::LN_10
+        })
+        .collect();
+    let n = source_pairs as f64;
+    let estimate = effects.iter().sum::<f64>() / n;
+    let width = (effects.iter().filter(|&&x| x.abs() > 1e-9).count() >= 30).then(|| {
+        let square = effects.iter().map(|x| x * x).sum::<f64>();
+        1.96 * ((square / n - estimate * estimate).max(0.) / (n - 1.)).sqrt()
+    });
+    (estimate, width.filter(|&w| w > 0.0))
+}
+
+pub(super) fn screen(games: &[&Game], reference: &[&Game], source_pairs: usize) {
+    let (estimate, width) = adjusted(games, reference, source_pairs);
+    let ci = if let Some(width) = width {
+        format!(
+            "approx. 95% paired CI [{:+.3}, {:+.3}]",
+            estimate - width,
+            estimate + width
+        )
+    } else {
+        "too few informative pairs for a CI".into()
+    };
+    let exposed = games.iter().filter(|g| g.prior.is_some()).count();
+    println!(
+        "Screen only | {exposed}/{} games reached a changed probe | adjusted delta {estimate:+.3} Elo over {source_pairs} source pairs | {ci}",
+        games.len()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjusted_delta_counts_only_post_probe_changes_and_scales_to_the_source() {
+        let missed = Game {
+            points: 2,
+            ..Game::default()
+        };
+        let won = Game {
+            points: 2,
+            prior: Some(0.75),
+            ..Game::default()
+        };
+        let drawn = Game {
+            points: 1,
+            prior: Some(0.75),
+            ..Game::default()
+        };
+        let new = [&won, &missed];
+        let old = [&drawn, &missed];
+        let unit = 400.0 / std::f64::consts::LN_10 / 100.;
+        let (value, interval) = adjusted(&new, &old, 100);
+        assert!((value - unit).abs() < 1e-12 && interval.is_none());
+        assert_eq!(adjusted(&new, &new, 100), (0., None));
+        assert!((adjusted(&new, &[], 100).0 - unit / 4.).abs() < 1e-12);
+        // Resample both colors as a pair. Opposing surprises cancel.
+        let lost = Game {
+            points: 0,
+            prior: Some(-0.75),
+            ..Game::default()
+        };
+        assert_eq!(adjusted(&[&won, &lost].repeat(100), &[], 100), (0., None));
+        let (a, ci) = adjusted(&new.repeat(40), &old.repeat(40), 100);
+        assert!((a - 40. * unit).abs() < 1e-10 && ci.unwrap() > 0.);
+    }
+
     #[test]
     fn matched_bootstrap_reuses_opening_indices() {
         let a = [1, 3, 1, 2, 3, 1, 2, 2];

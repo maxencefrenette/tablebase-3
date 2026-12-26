@@ -16,6 +16,7 @@ use shakmaty::{
     uci::UciMove,
 };
 use std::{
+    collections::BTreeSet,
     error::Error,
     fs::File,
     io::{BufRead, BufReader, Write},
@@ -61,7 +62,10 @@ uses no tables by default. Run mise run benchmark-setup once to get started.
   --verbose       Include probe counts, timing, nodes and pair histogram.
 
 Timed screens rerun both versions against raw Stockfish on affected pairs.
-Omit --changed for full confirmation. --nodes reuses unaffected game scores.
+These screens and timed --coverage --baseline-tables matches also report a
+delta adjusted by the forecast before the first changed probe. This assumes
+no earlier effect and zero gain on skipped games. For full confirmation omit
+--changed and --coverage. Fixed --nodes reuses unaffected scores.
 Use --against NAME --count [--coverage] to inspect a saved run.
 Filtering selects starting positions. All loaded tables remain active.
 Use benchmark-speed for random probe timing.";
@@ -79,6 +83,7 @@ struct Engine {
     output: BufReader<ChildStdout>,
     cardinality: usize,
     last_hits: u64,
+    last_wdl: f64,
     last_nodes: u64,
     nodes: u64,
     interior_hits: u64,
@@ -122,6 +127,7 @@ impl Engine {
             output,
             cardinality: 0,
             last_hits: 0,
+            last_wdl: 0.0,
             last_nodes: 0,
             nodes: 0,
             interior_hits: 0,
@@ -188,6 +194,12 @@ impl Engine {
                         .parse()?;
                 }
             }
+            if let Some((_, tail)) = line.split_once(" wdl ") {
+                let mut values = tail.split_whitespace();
+                let w: f64 = values.next().ok_or("missing UCI wins")?.parse()?;
+                let l: f64 = values.nth(1).ok_or("missing UCI losses")?.parse()?;
+                self.last_wdl = (w - l) / 1000.0;
+            }
             if let Some(value) = line.trim_end().strip_prefix(prefix) {
                 return Ok(value.to_owned());
             }
@@ -195,14 +207,25 @@ impl Engine {
     }
 
     fn new_game(&mut self) -> Result<()> {
+        self.last_wdl = 0.0;
         self.send("ucinewgame")?;
         self.send("isready")?;
         self.until("readyok")?;
         Ok(())
     }
 
+    fn coverage(&mut self) -> Result<Vec<String>> {
+        self.send("tb3coverage")?;
+        Ok(self
+            .until("tb3coverage")?
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn choose(&mut self, pos: &Chess, history: &str, go: &str) -> Result<Move> {
         self.last_hits = 0;
+        self.last_wdl = 0.0;
         self.last_nodes = 0;
         self.send(history)?;
         let start = Instant::now();
@@ -233,6 +256,8 @@ struct Game {
     coverage: Vec<String>,
     flagged: Option<usize>,
     points: usize, // half-points for the assisted side
+    #[serde(skip)]
+    prior: Option<f64>, // assisted expectation in [-1, 1] before the first relevant probe
     termination: String,
     history: String,
     hits: u64,
@@ -269,13 +294,14 @@ impl Clock {
 
 // Never adjudicate a game using WDL or an engine evaluation.
 fn play(
-    engines: &mut [Engine; 2],
+    mut engines: [&mut Engine; 2],
     mut pos: Chess,
     assisted: Color,
     nodes: Option<u64>,
+    watch: Option<&BTreeSet<String>>,
 ) -> Result<Game> {
     let mut clock = Clock([Duration::from_secs(1); 2]);
-    for engine in &mut *engines {
+    for engine in &mut engines {
         engine.new_game()?;
     }
     let before = engines.each_ref().map(|e| (e.elapsed, e.plies, e.nodes));
@@ -283,6 +309,8 @@ fn play(
     let control_hits = engines[0].total_hits;
     let interior = engines[1].interior_hits;
     let mut first_hit = None;
+    let mut coverage = Vec::new();
+    let mut prior = None;
     let mut flagged = None;
     let mut history = format!(
         "position fen {} moves",
@@ -312,7 +340,26 @@ fn play(
         let engine = &mut engines[usize::from(enabled)];
         let before_move = engine.elapsed;
         let m = engine.choose(&pos, &history, &clock.go(nodes))?;
-        if nodes.is_none() && !clock.charge(pos.turn(), engine.elapsed - before_move) {
+        let spent = engine.elapsed - before_move;
+        if engine.mode == Mode::Trace
+            && prior.is_none()
+            && let Some(watch) = watch
+        {
+            let keys = engine.coverage()?;
+            if keys.iter().any(|k| watch.contains(k)) {
+                // The other engine's prediction predates this search. A
+                // change on the first move gets the neutral forecast.
+                prior = Some(if enabled {
+                    -engines[0].last_wdl
+                } else {
+                    engines[1].last_wdl
+                });
+            }
+            if enabled {
+                coverage.extend(keys);
+            }
+        }
+        if nodes.is_none() && !clock.charge(pos.turn(), spent) {
             flagged = Some(usize::from(enabled));
             let score = if pos.has_insufficient_material(!pos.turn()) {
                 1
@@ -330,17 +377,19 @@ fn play(
         history.push_str(&format!(" {}", UciMove::from_standard(m)));
         pos.play_unchecked(m);
     };
-    let mut coverage = Vec::new();
+    if engines[0].mode == Mode::Trace {
+        engines[0].coverage()?; // clear control probes between games
+    }
     if engines[1].mode == Mode::Trace {
-        engines[1].send("tb3coverage")?;
-        coverage = engines[1]
-            .until("tb3coverage")?
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
+        coverage.extend(engines[1].coverage()?);
+        if watch.is_some() {
+            coverage.sort_unstable();
+            coverage.dedup();
+        }
     }
     Ok(Game {
         coverage,
+        prior,
         flagged,
         points,
         termination: termination.to_string(),
@@ -427,6 +476,7 @@ struct Match<'a> {
     baseline: Option<&'a Path>,
     table: &'a Path,
     incumbent: Option<&'a Path>,
+    watch: Option<BTreeSet<String>>,
     mode: Mode,
     cardinality: usize,
 }
@@ -465,6 +515,11 @@ impl Match<'_> {
                             .incumbent
                             .map(|p| Engine::start(self.binary, Some(p), self.mode))
                             .transpose()?;
+                        if self.watch.is_some() {
+                            for engine in engines.iter_mut().chain(&mut incumbent) {
+                                engine.send("setoption name UCI_ShowWDL value true")?;
+                            }
+                        }
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&id) = work.get(i) else {
@@ -472,27 +527,26 @@ impl Match<'_> {
                             };
                             let pos = &starts[id / 2];
                             let color = if id.is_multiple_of(2) { White } else { Black };
-                            let mut play_one = |other: Option<&mut Engine>| -> Result<Game> {
-                                if let Some(other) = other {
-                                    std::mem::swap(&mut engines[1], other);
-                                    let g = play(&mut engines, pos.clone(), color, nodes)?;
-                                    std::mem::swap(&mut engines[1], other);
-                                    Ok(g)
-                                } else {
-                                    play(&mut engines, pos.clone(), color, nodes)
-                                }
+                            let [control, candidate] = &mut engines;
+                            let mut play_one = |opponent: &mut Engine| {
+                                play(
+                                    [control, opponent],
+                                    pos.clone(),
+                                    color,
+                                    nodes,
+                                    self.watch.as_ref(),
+                                )
                             };
                             // Counterbalance order within each pair. Each timed run
                             // has a fresh raw opponent game and independent clocks.
                             let (game, reference) = if (i / 2 + i % 2).is_multiple_of(2) {
                                 (
-                                    play_one(None)?,
-                                    incumbent.as_mut().map(|e| play_one(Some(e))).transpose()?,
+                                    play_one(candidate)?,
+                                    incumbent.as_mut().map(play_one).transpose()?,
                                 )
                             } else {
-                                let old =
-                                    incumbent.as_mut().map(|e| play_one(Some(e))).transpose()?;
-                                (play_one(None)?, old)
+                                let old = incumbent.as_mut().map(&mut play_one).transpose()?;
+                                (play_one(candidate)?, old)
                             };
                             if tx.send(Ok((id, game, reference))).is_err() {
                                 return Ok(());
@@ -701,6 +755,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     };
     drop(tb);
     let baseline = baseline.map(Path::canonicalize).transpose()?;
+    let control_hash = baseline.as_deref().map(cache::hash).transpose()?;
     let control = baseline
         .as_ref()
         .map_or_else(|| "disabled".to_string(), |p| p.display().to_string());
@@ -786,19 +841,38 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         "{pairs} source pairs | {budget} | seed {seed} | skip {skip} | jobs {}",
         jobs.min(work.len())
     );
+    // Only coverage and cache replays need probes of missing classes.
+    let mode = if trace {
+        Mode::Trace
+    } else if nodes.is_some() && old.is_some() {
+        Mode::Plain
+    } else {
+        Mode::Native
+    };
+    let limit = if mode == Mode::Native { cardinality } else { 7 };
     println!(
-        "Candidate {} ({cardinality} pieces) | baseline tables {control} | probe limit 7",
+        "Candidate {} ({cardinality} pieces) | baseline tables {control} | probe limit {limit}",
         table.display()
     );
     let mut games: Vec<Option<Game>> = (0..2 * pairs).map(|_| None).collect();
     let mut fresh: Vec<Option<Game>> = (0..2 * pairs).map(|_| None).collect();
+    let watch = if nodes.is_some() {
+        None
+    } else if let Some(base) = baseline.as_ref().filter(|_| coverage) {
+        let prior = cache::payloads(&tablebase_probe::Tablebase::load(base)?);
+        let changed = cache::different(&prior, &tables);
+        (!changed.is_empty()).then(|| cache::probe_keys(&changed))
+    } else {
+        keys.as_ref().map(cache::probe_keys)
+    };
     let runner = Match {
         binary: &binary,
         jobs,
         baseline: baseline.as_deref(),
         table: &table,
         incumbent: incumbent.as_deref(),
-        mode: if trace { Mode::Trace } else { Mode::Plain },
+        mode,
+        watch,
         cardinality,
     };
     runner.run(&starts, nodes, &work, |id, g, other| {
@@ -827,6 +901,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         return Err("incumbent snapshot changed during run".into());
     }
     if cache::hash(&table)? != database
+        || baseline.as_deref().map(cache::hash).transpose()? != control_hash
         || cache::hash(&binary)? != engine
         || cache::hash(&source)? != book
     {
@@ -859,6 +934,9 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     }
     println!("Scored {} color-reversed pairs", actual.len() / 2);
     stats::summary(&actual, &reference, verbose, cardinality);
+    if runner.watch.is_some() {
+        stats::screen(&actual, &reference, pairs);
+    }
     println!(
         "Database {bytes} bytes | elapsed {:.2}s",
         started.elapsed().as_secs_f64()
@@ -942,7 +1020,7 @@ mod tests {
             let start = Instant::now();
             for pos in &starts {
                 for color in [White, Black] {
-                    let g = play(&mut engines, pos.clone(), color, Some(1000))?;
+                    let g = play(engines.each_mut(), pos.clone(), color, Some(1000), None)?;
                     results.push((g.history, g.points));
                 }
             }

@@ -159,8 +159,8 @@ impl Cache {
             }
         }
         // Never trust an incomplete declaration when payloads differ.
-        for key in self.tables.keys().chain(new.keys()) {
-            if self.tables.get(key) != new.get(key) && keys.insert(key.clone()) {
+        for key in different(&self.tables, new) {
+            if keys.insert(key.clone()) {
                 println!("Including additional changed payload {key}");
             }
         }
@@ -168,8 +168,29 @@ impl Cache {
     }
 }
 
+pub fn different(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> BTreeSet<String> {
+    a.keys()
+        .chain(b.keys())
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
+}
+
+// A DTZ probe also reads WDL. "i" denotes internal WDL lookups.
+pub fn probe_keys(keys: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = keys.clone();
+    for key in keys {
+        if let Some(name) = key.strip_prefix("w:") {
+            out.insert(format!("d:{name}"));
+            out.insert(format!("i:{name}"));
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct Index(BTreeMap<String, Vec<u64>>);
+
 impl Index {
     pub fn build(games: &[Game]) -> Self {
         let mut index = Self::default();
@@ -186,15 +207,10 @@ impl Index {
     }
     pub fn affected(&self, keys: &BTreeSet<String>, n: usize) -> Vec<bool> {
         let mut union = vec![0u64; n.div_ceil(64)];
-        for key in keys {
-            // A DTZ probe also reads WDL. "i" denotes internal WDL lookups.
-            let name = &key[2..];
-            let kinds = if key.starts_with("w:") { "wdi" } else { "d" };
-            for kind in kinds.chars() {
-                if let Some(bits) = self.0.get(&format!("{kind}:{name}")) {
-                    for (dst, src) in union.iter_mut().zip(bits) {
-                        *dst |= src;
-                    }
+        for key in probe_keys(keys) {
+            if let Some(bits) = self.0.get(&key) {
+                for (dst, src) in union.iter_mut().zip(bits) {
+                    *dst |= src;
                 }
             }
         }
