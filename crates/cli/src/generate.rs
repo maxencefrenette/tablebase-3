@@ -36,7 +36,12 @@ fn positions(role: Role, mut visit: impl FnMut(usize, Chess)) {
 
 /// Solve the least fixed point of positions where the stronger side can force mate.
 pub fn generate() -> Tablebase {
+    sliders().0
+}
+
+pub(crate) fn sliders() -> (Tablebase, Vec<u8>) {
     let mut bits = vec![0; BYTES];
+    let mut plies = vec![0; BYTES * 8];
     let mut parents = vec![Vec::<u32>::new(); BYTES * 8];
     let mut remaining = vec![0u8; BYTES * 8];
     let mut queue = VecDeque::new();
@@ -77,9 +82,10 @@ pub fn generate() -> Tablebase {
             }
             remaining[p] -= 1;
             if remaining[p] == 0 {
+                plies[p] = plies[i] + 1;
                 queue.push_back(p);
             }
         }
     }
-    Tablebase::from_three(bits)
+    (Tablebase::from_three(bits), plies)
 }

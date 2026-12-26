@@ -34,8 +34,14 @@ fn positions(layout: &Layout, pair: [Square; 2], mut visit: impl FnMut([Square; 
     }
 }
 
-fn solve(layout: &Layout, tb: &Tablebase, completed: &[Vec<u8>]) -> Vec<u8> {
+struct Solved {
+    bits: Vec<u8>,
+    losses: Vec<u8>,
+}
+
+fn solve(layout: &Layout, tb: &Tablebase, completed: &[Solved]) -> Solved {
     let mut bits = vec![0; layout.size()];
+    let mut losses = Vec::new();
     let mut start = 0;
     let progress = |&p: &[Square; 2]| layout.material.progress(p);
     for group in layout.pairs.chunk_by(|a, b| progress(a) == progress(b)) {
@@ -45,13 +51,13 @@ fn solve(layout: &Layout, tb: &Tablebase, completed: &[Vec<u8>]) -> Vec<u8> {
         let prefix = &bits[..start / 4];
         let lookup = |p: &Chess| {
             if p.board().occupied().count() < 4 {
-                return tb.probe(p);
+                return tb.probe_wdl(p);
             }
             let (id, j) = address(p.board(), p.turn());
             if LAYOUTS[id].material == layout.material {
                 Ok(read(prefix, j))
             } else {
-                Ok(read(&completed[id], j))
+                Ok(read(&completed[id].bits, j))
             }
         };
         for (plane, &pair) in group.iter().enumerate() {
@@ -61,7 +67,7 @@ fn solve(layout: &Layout, tb: &Tablebase, completed: &[Vec<u8>]) -> Vec<u8> {
                 let moves = pos.legal_moves();
                 if moves.is_empty() {
                     if pos.is_check() {
-                        graph.mark(i, Wdl::Loss);
+                        graph.mark(i, Wdl::Loss, 0);
                     }
                     return;
                 }
@@ -70,7 +76,7 @@ fn solve(layout: &Layout, tb: &Tablebase, completed: &[Vec<u8>]) -> Vec<u8> {
                     if m.is_capture() || m.role() == Pawn {
                         let mut child = pos.clone();
                         child.play_unchecked(m);
-                        graph.visit(i, with_ep(&child, lookup).unwrap());
+                        graph.visit(i, with_ep(&child, lookup).unwrap(), 1);
                         if graph.result[i] == Wdl::Win {
                             break;
                         }
@@ -89,15 +95,16 @@ fn solve(layout: &Layout, tb: &Tablebase, completed: &[Vec<u8>]) -> Vec<u8> {
                 }
             });
         }
-        graph.finish(&mut bits[start / 4..]);
+        graph.finish(&mut bits[start / 4..], &mut losses);
         start += group.len() * PLANE;
     }
-    bits
+    Solved { bits, losses }
 }
 struct Graph {
     parents: Vec<Vec<u32>>,
     remaining: Vec<u8>,
     result: Vec<Wdl>,
+    plies: Vec<u8>,
     queue: VecDeque<usize>,
 }
 
@@ -107,42 +114,57 @@ impl Graph {
             parents: vec![Vec::new(); n],
             remaining: vec![0; n],
             result: vec![Wdl::Draw; n],
+            plies: vec![0; n],
             queue: VecDeque::new(),
         }
     }
-    fn mark(&mut self, i: usize, w: Wdl) {
+    // Seed mates before moves that reset the clock. All later waves
+    // are FIFO, so the first winning edge minimizes distance and the
+    // final forced losing edge maximizes it.
+    fn mark(&mut self, i: usize, w: Wdl, plies: u8) {
         self.result[i] = w;
-        self.queue.push_back(i);
+        self.plies[i] = plies;
+        if plies == 0 {
+            self.queue.push_front(i);
+        } else {
+            self.queue.push_back(i);
+        }
     }
-    fn visit(&mut self, i: usize, child: Wdl) {
+    fn visit(&mut self, i: usize, child: Wdl, plies: u8) {
         if self.result[i] != Wdl::Draw {
             return;
         }
         match child {
-            Wdl::Loss => self.mark(i, Wdl::Win),
+            Wdl::Loss => self.mark(i, Wdl::Win, plies),
             Wdl::Win => {
                 self.remaining[i] -= 1;
                 if self.remaining[i] == 0 {
-                    self.mark(i, Wdl::Loss);
+                    self.mark(i, Wdl::Loss, plies);
                 }
             }
             Wdl::Draw => (),
         }
     }
-    fn finish(mut self, bits: &mut [u8]) {
+    fn finish(mut self, bits: &mut [u8], losses: &mut Vec<u8>) {
         while let Some(i) = self.queue.pop_front() {
             let w = self.result[i];
             bits[i / 4] |= (if w == Wdl::Win { 1 } else { 2 }) << (2 * (i % 4));
             for p in std::mem::take(&mut self.parents[i]) {
-                self.visit(p as usize, w);
+                self.visit(p as usize, w, self.plies[i] + 1);
             }
         }
+        losses.extend(
+            self.result
+                .into_iter()
+                .zip(self.plies)
+                .filter_map(|(w, d)| (w == Wdl::Loss).then_some(d)),
+        );
     }
 }
 
 /// Generate all WDL tables through four pieces, including promotions.
 pub fn generate_four() -> Tablebase {
-    let tb = crate::generate();
+    let (tb, sliders) = crate::generate::sliders();
     let mut completed = Vec::new();
     // Each promotion reduces the pawn count by one. Finish that entire
     // dependency layer before starting the next, limiting peak graph memory.
@@ -166,5 +188,6 @@ pub fn generate_four() -> Tablebase {
             LAYOUTS.len()
         );
     }
-    tb.with_four(completed)
+    let (bits, losses) = completed.into_iter().map(|s| (s.bits, s.losses)).unzip();
+    tb.with_four(bits).with_distances(sliders, losses)
 }

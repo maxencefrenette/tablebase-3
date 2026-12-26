@@ -8,9 +8,11 @@ use shakmaty::{
 };
 use std::{fs, io, path::Path};
 
+mod distance;
+mod ffi;
 pub mod four;
 mod kpk;
-pub use kpk::probe_kpk;
+use kpk::probe_kpk;
 
 /// Outcome for the side to move under perfect play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +31,7 @@ pub const BYTES: usize = (10 + 10) * BLOCK / 8;
 pub struct Tablebase {
     bits: Vec<u8>,
     four: four::Four,
+    distances: Option<distance::Distances>,
 }
 
 impl Tablebase {
@@ -38,6 +41,7 @@ impl Tablebase {
         Self {
             bits,
             four: four::Four::default(),
+            distances: None,
         }
     }
 
@@ -46,6 +50,9 @@ impl Tablebase {
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        if let Some(d) = &self.distances {
+            return d.save(self, path.as_ref());
+        }
         let mut data = [MAGIC, &self.bits].concat();
         self.four.write(&mut data);
         if data.len() > MAGIC.len() + BYTES {
@@ -56,6 +63,9 @@ impl Tablebase {
 
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = fs::read(path)?;
+        if let Some(frame) = file.strip_prefix(distance::MAGIC) {
+            return distance::load(frame);
+        }
         let end = MAGIC.len() + BYTES;
         // Version 1 stored a redundant 24 KiB pawn table after the sliders.
         let (has_four, offset) = match file.get(..8) {
@@ -82,6 +92,7 @@ impl Tablebase {
         };
         Ok(Self {
             four,
+            distances: None,
             bits: file[MAGIC.len()..end].to_vec(),
         })
     }
@@ -90,7 +101,8 @@ impl Tablebase {
         self.bits[i / 8] & (1 << (i % 8)) != 0
     }
 
-    pub fn probe(&self, pos: &Chess) -> Result<Wdl, &'static str> {
+    /// Outcome for the side to move. Unsupported positions return an error.
+    pub fn probe_wdl(&self, pos: &Chess) -> Result<Wdl, &'static str> {
         let board = pos.board();
         // A legal KPvK has neither castling nor en passant rights.
         if board.occupied() == (board.kings() | board.pawns())
@@ -108,7 +120,7 @@ impl Tablebase {
     }
 
     /// Direct lookup for a legal board without castling or en passant rights.
-    pub fn probe_board(&self, board: &Board, turn: Color) -> Result<Wdl, &'static str> {
+    fn probe_board(&self, board: &Board, turn: Color) -> Result<Wdl, &'static str> {
         if board.king_of(White).is_none()
             || board.king_of(Black).is_none()
             || (board.pawns() & shakmaty::Bitboard::BACKRANKS).any()

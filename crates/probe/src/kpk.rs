@@ -34,7 +34,12 @@ const RANKS: [[Bitboard; 8]; 8] = bands(255, 8);
 /// supplies a legal position consisting only of kings and pawns.
 /// Returns None for material other than one pawn and one king per side.
 #[inline]
-pub fn probe_kpk(white: Bitboard, black: Bitboard, pawns: Bitboard, turn: Color) -> Option<Wdl> {
+pub(super) fn probe_kpk(
+    white: Bitboard,
+    black: Bitboard,
+    pawns: Bitboard,
+    turn: Color,
+) -> Option<Wdl> {
     let pawn = pawns.single_square()?;
     if (pawns & Bitboard::BACKRANKS).any() {
         return None;
@@ -248,4 +253,86 @@ fn wins(p: Square, w: Square, b: Square) -> bool {
         return wr + 4 > bp;
     }
     rank(b) >= 7 && r >= 6
+}
+
+// WDL remains entirely rule-based. To choose moves, solve just the king
+// maneuvers for the current pawn square, once in memory. A winning push
+// terminates this graph, so no other pawn square's distances are needed.
+pub(super) fn distance_key(board: &Board, turn: Color) -> Option<(Square, usize)> {
+    let pawn = board.pawns().single_square()?;
+    let side = board.color_at(pawn)?;
+    let flip =
+        (if side == Black { 56 } else { 0 }) | (if pawn.file().to_usize() >= 4 { 7 } else { 0 });
+    let norm = |sq: Square| Square::new(sq.to_u32() ^ flip);
+    let king = |c| norm(board.king_of(c).unwrap()).to_usize();
+    Some((
+        norm(pawn),
+        (king(side) * 64 + king(!side)) * 2 + usize::from(turn != side),
+    ))
+}
+
+fn distance_index(pos: &Chess) -> usize {
+    let k = |c| pos.board().king_of(c).unwrap().to_usize();
+    (k(White) * 64 + k(Black)) * 2 + usize::from(pos.turn() == Black)
+}
+
+pub(super) fn distances(tb: &Tablebase, pawn: Square) -> Vec<u8> {
+    use shakmaty::{CastlingMode, Setup};
+    use std::collections::VecDeque;
+    const N: usize = 64 * 64 * 2;
+    let mut plies = vec![0; N];
+    let mut queue = VecDeque::new();
+    let mut remaining = vec![0u8; N];
+    let mut parents = vec![Vec::<u16>::new(); N];
+    // The caller normalizes to an upward-moving pawn.
+    for w in Square::ALL {
+        for b in Square::ALL {
+            if w == pawn || b == pawn || w.distance(b) <= 1 {
+                continue;
+            }
+            let mut setup = Setup::empty();
+            setup.board.set_piece_at(w, King.of(White));
+            setup.board.set_piece_at(b, King.of(Black));
+            setup.board.set_piece_at(pawn, Pawn.of(White));
+            for turn in [White, Black] {
+                setup.turn = turn;
+                let Ok(pos) = setup.clone().position::<Chess>(CastlingMode::Standard) else {
+                    continue;
+                };
+                if tb.probe_wdl(&pos) != Ok(if turn == White { Wdl::Win } else { Wdl::Loss }) {
+                    continue;
+                }
+                let i = distance_index(&pos);
+                let moves = pos.legal_moves();
+                remaining[i] = if turn == White { 1 } else { moves.len() as u8 };
+                for m in moves {
+                    let mut child = pos.clone();
+                    child.play_unchecked(m);
+                    if m.role() == Pawn {
+                        if tb.probe_wdl(&child) == Ok(Wdl::Loss) {
+                            remaining[i] = 0;
+                            plies[i] = 1;
+                            queue.push_back(i);
+                            break;
+                        }
+                    } else {
+                        parents[distance_index(&child)].push(i as u16);
+                    }
+                }
+            }
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        for &p in &parents[i] {
+            let p = p as usize;
+            if remaining[p] != 0 {
+                remaining[p] -= 1;
+                if remaining[p] == 0 {
+                    plies[p] = plies[i] + 1;
+                    queue.push_back(p);
+                }
+            }
+        }
+    }
+    plies
 }

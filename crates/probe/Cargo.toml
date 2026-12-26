@@ -3,5 +3,9 @@ name = "tablebase-probe"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 shakmaty.workspace = true
+zstd = { version = "0.13", default-features = false }

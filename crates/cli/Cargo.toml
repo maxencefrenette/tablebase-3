@@ -1,11 +1,9 @@
 [package]
-name = "stockfish-ffi"
+name = "tablebase-3"
 version.workspace = true
 edition.workspace = true
 
-[lib]
-crate-type = ["staticlib"]
-
 [dependencies]
+fastrand = "2.5.0"
 shakmaty.workspace = true
 tablebase-probe.workspace = true

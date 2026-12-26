@@ -28,6 +28,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string_view>
@@ -64,11 +65,20 @@ namespace Stockfish {
 
 namespace {
 
-extern "C" int tb3_load(const char* path);
-extern "C" int tb3_probe(Bitboard white, Bitboard black, Bitboard pawns, Bitboard knights,
-                         Bitboard bishops, Bitboard rooks, Bitboard queens, Bitboard kings,
-                         int turn, int ep);
+extern "C" {
+using Tb3Probe = int(Bitboard white, Bitboard black, Bitboard pawn, Bitboard knight,
+                     Bitboard bishop, Bitboard rook, Bitboard queen, Bitboard king, int turn, int ep);
+int      tb3_load(const char* path);
+Tb3Probe tb3_probe_wdl;
+Tb3Probe tb3_probe_dtz;
+}
 bool useTb3 = false;
+
+int probe_tb3(const Position& pos, Tb3Probe probe) {
+    return probe(pos.pieces(WHITE), pos.pieces(BLACK), pos.pieces(PAWN), pos.pieces(KNIGHT),
+                 pos.pieces(BISHOP), pos.pieces(ROOK), pos.pieces(QUEEN), pos.pieces(KING),
+                 pos.side_to_move(), pos.ep_square());
+}
 
 constexpr int TBPIECES = 7;  // Max number of supported pieces
 constexpr int MAX_DTZ =
@@ -1518,10 +1528,8 @@ WDLScore Tablebases::probe_wdl(Position& pos, ProbeState* result) {
     *result = OK;
     if (useTb3)
     {
-        int wdl = tb3_probe(pos.pieces(WHITE), pos.pieces(BLACK), pos.pieces(PAWN),
-                            pos.pieces(KNIGHT), pos.pieces(BISHOP), pos.pieces(ROOK),
-                            pos.pieces(QUEEN), pos.pieces(KING), pos.side_to_move(), pos.ep_square());
-        if (wdl <= WDLWin)
+        int wdl = probe_tb3(pos, tb3_probe_wdl);
+        if (wdl != std::numeric_limits<int>::max())
             return WDLScore(wdl);
         *result = FAIL;
         return WDLDraw;
@@ -1557,7 +1565,15 @@ WDLScore Tablebases::probe_wdl(Position& pos, ProbeState* result) {
 // then do not accept moves leading to dtz + 50-move-counter == 100.
 int Tablebases::probe_dtz(Position& pos, ProbeState* result) {
 
-    *result      = OK;
+    *result = OK;
+    if (useTb3)
+    {
+        int dtz = probe_tb3(pos, tb3_probe_dtz);
+        if (dtz != std::numeric_limits<int>::max())
+            return dtz;
+        *result = FAIL;
+        return 0;
+    }
     WDLScore wdl = search<true>(pos, result);
 
     if (*result == FAIL || wdl == WDLDraw)  // DTZ tables don't store draws
@@ -1760,7 +1776,7 @@ Config Tablebases::rank_root_moves(const OptionsMap&  options,
     if (config.cardinality >= popcount(pos.pieces()) && !pos.can_castle(ANY_CASTLING))
     {
         // Rank moves using DTZ tables
-        config.rootInTB = !useTb3 && root_probe(pos, rootMoves, options["Syzygy50MoveRule"], rankDTZ);
+        config.rootInTB = root_probe(pos, rootMoves, options["Syzygy50MoveRule"], rankDTZ);
 
         if (!config.rootInTB)
         {

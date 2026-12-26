@@ -9,12 +9,14 @@ use shakmaty::{
 use std::{
     error::Error,
     hint::black_box,
+    path::Path,
     time::{Duration, Instant},
 };
-use tablebase_3::Tablebase;
+use tablebase_probe::Tablebase;
 
 const HELP: &str = "usage: tablebase-3 benchmark [--table KQvKR] [--probes N]
-Samples legal positions uniformly by material class, or just the chosen table.
+    [--dtz] [--tables FILE]
+Sample all native material classes uniformly or choose one with --table.
 Defaults to 1,000,000 probes. Loading and position generation are excluded.
 Use benchmark elo --help for Stockfish matches.";
 
@@ -53,11 +55,10 @@ pub(super) fn sample(rng: &mut Rng, pieces: &[Piece]) -> Chess {
     }
 }
 
-pub fn run(
-    args: &[String],
-    load: impl FnOnce() -> std::io::Result<Tablebase>,
-) -> Result<(), Box<dyn Error>> {
+pub fn run(args: &[String], default: &Path) -> Result<(), Box<dyn Error>> {
     let mut table = None;
+    let mut path = default;
+    let mut distance = false;
     let mut count = 1_000_000usize;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -66,6 +67,8 @@ pub fn run(
                 println!("{HELP}");
                 return Ok(());
             }
+            "--dtz" => distance = true,
+            "--tables" => path = Path::new(args.next().ok_or(HELP)?),
             "--table" => table = Some(args.next().ok_or(HELP)?.as_str()),
             "--probes" => count = args.next().ok_or(HELP)?.parse()?,
             _ => return Err(HELP.into()),
@@ -75,11 +78,13 @@ pub fn run(
         return Err("--probes must be positive".into());
     }
     let filter = table.map(material).transpose()?;
-    let tb = load()?;
+    let tb = Tablebase::load(path)?;
     let mut classes = tb.material_classes();
     if let Some(pieces) = filter {
-        if !classes.iter().any(|class| class.len() == pieces.len()) {
-            return Err("four-man tablebase not loaded".into());
+        if pieces.len() > tb.max_pieces() {
+            return Err(
+                format!("loaded tablebase covers at most {} pieces", tb.max_pieces()).into(),
+            );
         }
         classes = vec![pieces];
     }
@@ -89,6 +94,7 @@ pub fn run(
     let mut batch = Vec::with_capacity(16384);
     let mut elapsed = Duration::ZERO;
     let mut remaining = count;
+    let mut hits = 0;
     while remaining > 0 {
         batch.clear();
         for _ in 0..remaining.min(batch.capacity()) {
@@ -98,14 +104,19 @@ pub fn run(
         remaining -= batch.len();
         let start = Instant::now();
         for pos in &batch {
-            black_box(tb.probe(pos)?);
+            hits += usize::from(if distance {
+                black_box(tb.probe_dtz(pos)).is_some()
+            } else {
+                black_box(tb.probe_wdl(pos)).is_ok()
+            });
         }
         elapsed += start.elapsed();
     }
     let seconds = elapsed.as_secs_f64();
     println!(
-        "{} | {count} probes | {:.3} ms | {:.1} ns/probe | {:.2} M probes/s",
-        table.unwrap_or("all tables"),
+        "{} | {} | {count} probes | {hits} hits | {:.3} ms | {:.1} ns/probe | {:.2} M probes/s",
+        table.unwrap_or("native tables"),
+        if distance { "DTZ" } else { "WDL" },
         seconds * 1e3,
         seconds * 1e9 / count as f64,
         count as f64 / seconds / 1e6
@@ -129,7 +140,7 @@ mod tests {
                 Rook.of(Black)
             ]
         );
-        for invalid in ["", "Kv", "QvK", "KKvK", "KXvK", "KQvKRP", "KvKvK"] {
+        for invalid in ["", "Kv", "QvK", "KKvK", "KXvK", "KRPvKR", "KvKvK"] {
             assert!(material(invalid).is_err(), "{invalid}");
         }
     }

@@ -1042,7 +1042,7 @@ config-sanity: net
 	@test "$(comp)" = "gcc" || test "$(comp)" = "icx" || test "$(comp)" = "mingw" || test "$(comp)" = "clang" \
 	|| test "$(comp)" = "armv7a-linux-androideabi16-clang"  || test "$(comp)" = "aarch64-linux-android21-clang"
 
-$(EXE): $(OBJS)
+$(EXE): $(OBJS) $(filter %.a,$(EXTRALDFLAGS))
 	+$(CXX) -o $@ $(OBJS) $(LDFLAGS)
 
 # Force recompilation to ensure version info is up-to-date

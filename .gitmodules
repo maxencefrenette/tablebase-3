@@ -1,0 +1,4 @@
+[submodule "books"]
+	path = books
+	url = https://github.com/official-stockfish/books.git
+	shallow = true

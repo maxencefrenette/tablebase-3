@@ -143,7 +143,7 @@ pub static LAYOUTS: LazyLock<Vec<Layout>> = LazyLock::new(|| {
 });
 
 #[derive(Default)]
-pub(super) struct Four(Vec<Vec<u8>>);
+pub(super) struct Four(pub(super) Vec<Vec<u8>>);
 
 pub fn read(bits: &[u8], i: usize) -> Wdl {
     match (bits[i / 4] >> (2 * (i % 4))) & 3 {
@@ -247,6 +247,7 @@ impl Tablebase {
                 .all(|(t, l)| t.len() == l.size())
         );
         self.four = Four(tables);
+        self.distances = None;
         self
     }
 

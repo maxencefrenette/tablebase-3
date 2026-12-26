@@ -2,8 +2,16 @@
 rust = "1.100.1"
 
 [tasks.stockfish]
-description = "Build Stockfish with the Rust WDL probe library"
+description = "Build Stockfish with the Rust tablebase library"
 run = """
-cargo build --release -p stockfish-ffi
-make -C stockfish/src -j4 build ARCH=native EXTRALDFLAGS=../../target/release/libstockfish_ffi.a
+cargo build --release -p tablebase-probe
+make -C stockfish/src -j4 build ARCH=native EXTRALDFLAGS=../../target/release/libtablebase_probe.a
+"""
+
+[tasks.elo-book]
+description = "Extract the Lichess opening book from the Stockfish books submodule"
+run = """
+git submodule update --init -- books
+mkdir -p target/elo
+unzip -oq books/popularpos_lichess_v3.epd.zip popularpos_lichess_v3.epd -d target/elo
 """
