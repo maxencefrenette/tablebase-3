@@ -1070,7 +1070,12 @@ mod tests {
     #[ignore = "requires mise run stockfish and data/4man.wdl"]
     fn probes_agree_with_rust() -> Result<()> {
         use tablebase_probe::{Tablebase, Wdl};
-        let path = crate::workspace_root().join("data/4man.wdl");
+        let dir = crate::workspace_root().join("data");
+        let path = if dir.join("5man.wdl").is_file() {
+            dir.join("5man.wdl")
+        } else {
+            dir.join("4man.wdl")
+        };
         let tb = Tablebase::load(&path)?;
         let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Native)?;
         let mut check = |pos: Chess| -> Result<()> {
@@ -1086,7 +1091,8 @@ mod tests {
             assert_eq!(reply.trim(), format!("{expected} (1)"), "{fen}");
             assert_eq!(
                 engine.until("Tablebases DTZ:")?.trim(),
-                format!("{} (1)", tb.probe_dtz(&pos).unwrap()),
+                tb.probe_dtz(&pos)
+                    .map_or_else(|| "0 (0)".into(), |d| format!("{d} (1)")),
                 "{fen}"
             );
             Ok(())

@@ -5,7 +5,7 @@ use shakmaty::Color;
 use std::sync::LazyLock;
 
 pub const PLANE: usize = 64 * 64 * 2;
-const ROLES: [Role; 5] = [Pawn, Knight, Bishop, Rook, Queen];
+pub(super) const ROLES: [Role; 5] = [Pawn, Knight, Bishop, Rook, Queen];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Material {
@@ -214,18 +214,23 @@ pub fn address(board: &Board, mut turn: Color) -> (usize, usize) {
     (id, LAYOUTS[id].index(pair, kings, turn))
 }
 
-// With two pawns on the fourth/fifth rank, every reply clears en passant
-// and neither pawn can double push. Evaluate the full move list, including
-// positions where the en passant capture is the only legal move.
+// The stored position covers all non-EP moves. If EP is forced, ignore
+// the terminal value of the position with the right removed.
 pub fn with_ep(
     pos: &Chess,
     lookup: impl Fn(&Chess) -> Result<Wdl, &'static str>,
 ) -> Result<Wdl, &'static str> {
-    if pos.legal_ep_square().is_none() {
-        return lookup(pos);
+    let regular = lookup(pos)?;
+    if regular == Wdl::Win || pos.legal_ep_square().is_none() {
+        return Ok(regular);
     }
-    let mut best = Wdl::Loss;
-    for m in pos.legal_moves() {
+    let moves = pos.legal_moves();
+    let mut best = if moves.iter().all(|m| m.is_en_passant()) {
+        Wdl::Loss
+    } else {
+        regular
+    };
+    for m in moves.into_iter().filter(|m| m.is_en_passant()) {
         let mut child = pos.clone();
         child.play_unchecked(m);
         match lookup(&child)? {
@@ -246,6 +251,7 @@ impl Tablebase {
                 .zip(LAYOUTS.iter())
                 .all(|(t, l)| t.len() == l.size())
         );
+        self.archive = None;
         self.four = Four(tables);
         self.distances = None;
         self
@@ -267,6 +273,13 @@ impl Tablebase {
                 m.second.of(if m.split { Black } else { White }),
             ]);
         }
+        if let Some(a) = &self.archive {
+            for mat in a.classes() {
+                let mut pieces = kings.to_vec();
+                pieces.extend(mat.0);
+                classes.push(pieces);
+            }
+        }
         classes
     }
 
@@ -276,5 +289,28 @@ impl Tablebase {
         }
         let (id, i) = address(board, turn);
         Ok(read(&self.four.0[id], i))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shakmaty::{CastlingMode, fen::Fen};
+
+    #[test]
+    fn optional_en_passant_cannot_replace_a_better_result() {
+        let pos = "8/8/8/8/2pP4/8/8/K5k1 b - d3 0 1"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position::<Chess>(CastlingMode::Standard)
+            .unwrap();
+        let lookup = |p: &Chess| {
+            Ok(if p.board().occupied().count() == 4 {
+                Wdl::Win
+            } else {
+                Wdl::Draw
+            })
+        };
+        assert_eq!(with_ep(&pos, lookup), Ok(Wdl::Win));
     }
 }

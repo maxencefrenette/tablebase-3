@@ -9,3 +9,4 @@ version = "0.1.0"
 [workspace.dependencies]
 shakmaty = "0.31.0"
 tablebase-probe = { path = "crates/probe" }
+zstd = { version = "0.13", default-features = false }

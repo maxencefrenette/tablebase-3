@@ -139,7 +139,7 @@ impl Tablebase {
         self.dtz_from_board(pos.board(), pos.turn(), wdl, || self.winning_dtz(pos))
     }
 
-    // Only four-piece wins need legal successors to reconstruct the distance.
+    // Four- and five-piece wins need legal successors to reconstruct the distance.
     pub(super) fn dtz_from_board(
         &self,
         board: &Board,
@@ -170,7 +170,10 @@ impl Tablebase {
             });
         }
         if wdl == Wdl::Loss {
-            return Some(-i32::from(self.loss_plies(data, board, turn).max(1)));
+            return Some(-i32::from(self.loss_plies(data, board, turn)?.max(1)));
+        }
+        if board.occupied().count() == 5 && !self.archive.as_ref()?.has_dtz(board, turn) {
+            return None;
         }
         winning()
     }
@@ -186,15 +189,18 @@ impl Tablebase {
                 if m.is_zeroing() {
                     return Some(1);
                 }
-                best = best.min(1 + i32::from(self.loss_plies(data, child.board(), child.turn())));
+                best = best.min(1 + i32::from(self.loss_plies(data, child.board(), child.turn())?));
             }
         }
         (best != i32::MAX).then_some(best)
     }
 
-    fn loss_plies(&self, data: &Distances, board: &Board, turn: Color) -> u8 {
+    fn loss_plies(&self, data: &Distances, board: &Board, turn: Color) -> Option<u8> {
+        if board.occupied().count() == 5 {
+            return self.archive.as_ref()?.loss_plies(board, turn);
+        }
         let (id, i) = four::address(board, turn);
-        data.four[id].get(&self.four.0[id], i)
+        Some(data.four[id].get(&self.four.0[id], i))
     }
 }
 
@@ -203,10 +209,10 @@ impl Tablebase {
 impl Tablebase {
     pub fn visit_payloads(&self, mut visit: impl FnMut(&str, &[u8], Option<&[u8]>)) {
         let classes = self.material_classes();
-        for (i, pieces) in classes.iter().enumerate() {
+        for (i, pieces) in classes.iter().take_while(|p| p.len() <= 4).enumerate() {
             let name = super::material_name(pieces);
             let (wdl, dtz) = if pieces.len() == 4 {
-                let id = i - (classes.len() - self.four.0.len());
+                let id = i - (four::ROLES.len() + 1);
                 (
                     self.four.0[id].as_slice(),
                     self.distances.as_ref().map(|d| d.four[id].plies.as_slice()),
@@ -223,6 +229,9 @@ impl Tablebase {
                 (&[][..], self.distances.as_ref().map(|_| &[][..]))
             };
             visit(&name, wdl, dtz);
+        }
+        if let Some(a) = &self.archive {
+            a.visit(visit)
         }
     }
 }

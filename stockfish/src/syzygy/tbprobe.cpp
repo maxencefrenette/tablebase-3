@@ -1804,6 +1804,11 @@ Config Tablebases::rank_root_moves(const OptionsMap&  options,
             m.tbRank = 0;
     }
 
+    // Keep the smaller tables live throughout search. Probe compressed
+    // five-piece blocks within two captures of the root.
+    if (useTb3 && popcount(pos.pieces()) > 7)
+        config.cardinality = std::min(config.cardinality, 4);
+
     return config;
 }
 }  // namespace Stockfish

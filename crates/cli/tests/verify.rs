@@ -183,3 +183,141 @@ fn verify_native_tables() {
     assert_eq!(total, 136_166_318);
     println!("Verified {total} canonical legal four-piece positions");
 }
+
+// Check the encoded tables through both public interfaces. This exercises
+// decompression, move generation and color reversal independently of the
+// generator's own checks on the uncompressed, canonical positions.
+#[test]
+#[ignore = "requires generate --five, run in release mode"]
+fn verify_five() {
+    use shakmaty::EnPassantMode;
+    use tablebase_probe::{Wdl, material_name};
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/5man.wdl");
+    assert!(path.metadata().unwrap().len() < 1_000_000_000);
+    let tb = Tablebase::load(path).unwrap();
+
+    // ...Qg4 reaches a loss in exactly 100 plies for White with a fresh
+    // clock. The quiet move itself costs a ply, so Black cannot force a
+    // win from the parent under the 50-move rule.
+    for (fen, d) in [
+        ("3k4/7R/6K1/5P2/2q5/8/8/8 b - - 0 1", 0),
+        ("3k4/7R/6K1/5P2/6q1/8/8/8 w - - 0 1", -100),
+    ] {
+        let pos = fen
+            .parse::<shakmaty::fen::Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        assert_eq!(distance(&tb, &pos), d);
+    }
+    let mut dtz = std::collections::BTreeSet::new();
+    tb.visit_payloads(|name, _, d| {
+        if d.is_some() {
+            dtz.insert(name.to_owned());
+        }
+    });
+    let classes: Vec<_> = tb
+        .material_classes()
+        .into_iter()
+        .filter(|c| c.len() == 5)
+        .collect();
+    assert_eq!(classes.len(), 110);
+    let mut rng = fastrand::Rng::with_seed(123456);
+    for pieces in classes {
+        let has_dtz = dtz.contains(&material_name(&pieces));
+        for i in 0..100 {
+            let ep = i < 25 && pieces.contains(&Pawn.of(Black)) && pieces.contains(&Pawn.of(White));
+            let pos: Chess = loop {
+                let mut setup = Setup::empty();
+                setup.turn = if rng.bool() { White } else { Black };
+                let mut squares = Square::ALL;
+                rng.shuffle(&mut squares);
+                if ep {
+                    setup.turn = White;
+                    setup.ep_square = Some(Square::D6);
+                    for (piece, square) in
+                        [(Pawn.of(White), Square::C5), (Pawn.of(Black), Square::D5)]
+                    {
+                        let i = pieces.iter().position(|&p| p == piece).unwrap();
+                        let j = squares.iter().position(|&s| s == square).unwrap();
+                        squares.swap(i, j);
+                    }
+                }
+                for (&p, &sq) in pieces.iter().zip(squares.iter()) {
+                    setup.board.set_piece_at(sq, p);
+                }
+                if let Ok(pos) = setup.position::<Chess>(CastlingMode::Standard)
+                    && (!ep || pos.legal_ep_square().is_some())
+                {
+                    break pos;
+                }
+            };
+            let wdl = tb.probe_wdl(&pos).unwrap();
+            let d = tb.probe_dtz(&pos);
+            if has_dtz {
+                let expected = by_moves(&tb, &pos, |child| match distance(&tb, child) {
+                    // One more reversible move would exceed the 50-move limit.
+                    100 | -100 => 0,
+                    ply => ply,
+                });
+                assert_eq!(distance(&tb, &pos), expected, "{pos:?}");
+            } else {
+                // All classes hitting the 100-ply horizon store distances.
+                let expected = by_moves(&tb, &pos, |child| match tb.probe_wdl(child).unwrap() {
+                    Wdl::Win => 1,
+                    Wdl::Draw => 0,
+                    Wdl::Loss => -1,
+                });
+                assert_eq!(
+                    wdl,
+                    if expected > 0 {
+                        Wdl::Win
+                    } else if expected < 0 {
+                        Wdl::Loss
+                    } else {
+                        Wdl::Draw
+                    },
+                    "{pos:?}"
+                );
+                assert_eq!(d, (wdl == Wdl::Draw).then_some(0));
+            }
+            let mut other = pos.to_setup(EnPassantMode::Legal);
+            other.mirror();
+            let mirror: Chess = other.position(CastlingMode::Standard).unwrap();
+            let b = mirror.board();
+            let side = i32::from(mirror.turn() == Black);
+            let ep = mirror.legal_ep_square().map_or(64, |sq| sq as i32);
+            assert_eq!(
+                tb.probe_wdl_stockfish(
+                    b.white().0,
+                    b.black().0,
+                    b.pawns().0,
+                    b.knights().0,
+                    b.bishops().0,
+                    b.rooks().0,
+                    b.queens().0,
+                    b.kings().0,
+                    side,
+                    ep,
+                ),
+                Ok(wdl)
+            );
+            assert_eq!(
+                tb.probe_dtz_stockfish(
+                    b.white().0,
+                    b.black().0,
+                    b.pawns().0,
+                    b.knights().0,
+                    b.bishops().0,
+                    b.rooks().0,
+                    b.queens().0,
+                    b.kings().0,
+                    side,
+                    ep,
+                ),
+                d
+            );
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! Two- through four-man chess tablebases without castling or move counters.
+//! Two- through five-man chess tablebases without castling or move counters.
 use shakmaty::{
     Board, Chess, Color,
     Color::{Black, White},
@@ -6,12 +6,17 @@ use shakmaty::{
     Role::{self, *},
     Square,
 };
-use std::{fs, io, path::Path};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+};
 
 mod coverage;
 pub use coverage::material_name;
 mod distance;
 mod ffi;
+pub mod five;
 pub mod four;
 mod kpk;
 use kpk::probe_kpk;
@@ -29,8 +34,9 @@ const MAGIC: &[u8] = b"TB3WDL02";
 const BLOCK: usize = 64 * 64 * 2;
 pub const BYTES: usize = (10 + 10) * BLOCK / 8;
 
-/// Packed WDL tables for up to three or four pieces.
+/// Native WDL tables with optional distances.
 pub struct Tablebase {
+    archive: Option<five::storage::Archive>,
     bits: Vec<u8>,
     four: four::Four,
     distances: Option<distance::Distances>,
@@ -44,14 +50,24 @@ impl Tablebase {
             bits,
             four: four::Four::default(),
             distances: None,
+            archive: None,
         }
     }
 
     pub fn max_pieces(&self) -> usize {
-        if self.four.is_empty() { 3 } else { 4 }
+        if self.archive.is_some() {
+            5
+        } else if self.four.is_empty() {
+            3
+        } else {
+            4
+        }
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        if let Some(a) = &self.archive {
+            return a.save(path.as_ref());
+        }
         if let Some(d) = &self.distances {
             return d.save(self, path.as_ref());
         }
@@ -63,8 +79,16 @@ impl Tablebase {
         fs::write(path, data)
     }
 
+    /// Five-man archives are memory mapped. Replace them atomically and
+    /// keep the underlying file immutable while any reader is active.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
-        let file = fs::read(path)?;
+        let mut input = fs::File::open(path)?;
+        let mut file = vec![0; 8];
+        input.read_exact(&mut file)?;
+        if file == five::MAGIC {
+            return five::storage::load(&input);
+        }
+        input.read_to_end(&mut file)?;
         if let Some(frame) = file.strip_prefix(distance::MAGIC) {
             return distance::load(frame);
         }
@@ -95,6 +119,7 @@ impl Tablebase {
         Ok(Self {
             four,
             distances: None,
+            archive: None,
             bits: file[MAGIC.len()..end].to_vec(),
         })
     }
@@ -119,7 +144,7 @@ impl Tablebase {
             return Err("position exceeds loaded tablebase size");
         }
         four::with_ep(pos, |child| {
-            if pos.ep_square(shakmaty::EnPassantMode::Always).is_some() {
+            if child.board().occupied() != board.occupied() {
                 coverage::dependency(child.board());
             }
             self.probe_board(child.board(), child.turn())
@@ -136,7 +161,14 @@ impl Tablebase {
         }
         match board.occupied().count() {
             4 => return self.probe_four(board, turn),
-            5.. => return Err("expected at most four pieces including kings"),
+            5 => {
+                return self
+                    .archive
+                    .as_ref()
+                    .and_then(|a| a.wdl(board, turn))
+                    .ok_or("five-man class unavailable");
+            }
+            6.. => return Err("expected at most five pieces including kings"),
             _ => (),
         }
         if board.pawns().any() {

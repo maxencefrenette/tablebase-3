@@ -7,5 +7,6 @@ edition.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+memmap2 = "0.9.12"
 shakmaty.workspace = true
-zstd = { version = "0.13", default-features = false }
+zstd.workspace = true
