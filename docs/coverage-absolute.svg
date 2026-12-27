@@ -3,15 +3,14 @@
 <rect width="480" height="340" rx="14" fill="#f7f9fc"/>
 <g font-family="system-ui, sans-serif" fill="#172d43">
 <text x="22" y="33" font-size="20" font-weight="700">Covered positions</text>
-<text x="458" y="32" font-size="13" text-anchor="end" fill="#486077">Logarithmic scale</text>
-<path d="M60 292H458" stroke="#d4dfea"/><text x="51" y="296" text-anchor="end" font-size="13" fill="#486077">100K</text>
-<path d="M60 262H458" stroke="#d4dfea"/><text x="51" y="266" text-anchor="end" font-size="13" fill="#486077">1M</text>
-<path d="M60 232H458" stroke="#d4dfea"/><text x="51" y="236" text-anchor="end" font-size="13" fill="#486077">10M</text>
-<path d="M60 202H458" stroke="#d4dfea"/><text x="51" y="206" text-anchor="end" font-size="13" fill="#486077">100M</text>
-<path d="M60 172H458" stroke="#d4dfea"/><text x="51" y="176" text-anchor="end" font-size="13" fill="#486077">1B</text>
-<path d="M60 142H458" stroke="#d4dfea"/><text x="51" y="146" text-anchor="end" font-size="13" fill="#486077">10B</text>
-<path d="M60 112H458" stroke="#d4dfea"/><text x="51" y="116" text-anchor="end" font-size="13" fill="#486077">100B</text>
-<path d="M60 82H458" stroke="#d4dfea"/><text x="51" y="86" text-anchor="end" font-size="13" fill="#486077">1T</text>
+<path d="M60 292H458" stroke="#d4dfea"/><text x="51" y="296" text-anchor="end" font-size="13">100K</text>
+<path d="M60 262H458" stroke="#d4dfea"/><text x="51" y="266" text-anchor="end" font-size="13">1M</text>
+<path d="M60 232H458" stroke="#d4dfea"/><text x="51" y="236" text-anchor="end" font-size="13">10M</text>
+<path d="M60 202H458" stroke="#d4dfea"/><text x="51" y="206" text-anchor="end" font-size="13">100M</text>
+<path d="M60 172H458" stroke="#d4dfea"/><text x="51" y="176" text-anchor="end" font-size="13">1B</text>
+<path d="M60 142H458" stroke="#d4dfea"/><text x="51" y="146" text-anchor="end" font-size="13">10B</text>
+<path d="M60 112H458" stroke="#d4dfea"/><text x="51" y="116" text-anchor="end" font-size="13">100B</text>
+<path d="M60 82H458" stroke="#d4dfea"/><text x="51" y="86" text-anchor="end" font-size="13">1T</text>
 <g text-anchor="middle" font-size="14">
 <rect x="76" y="244.28" width="48" height="47.72" rx="3" fill="#087c75"/>
 <text x="100" y="235.28" font-weight="700">3.90M</text>

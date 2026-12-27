@@ -110,7 +110,6 @@ fn chart(data: &[Coverage], relative: bool) -> String {
 <rect width="480" height="340" rx="14" fill="#f7f9fc"/>
 <g font-family="system-ui, sans-serif" fill="#172d43">
 <text x="22" y="33" font-size="20" font-weight="700">{title}</text>
-<text x="458" y="32" font-size="13" text-anchor="end" fill="#486077">{scale}</text>
 "##
     );
     let log_labels = ["100K", "1M", "10M", "100M", "1B", "10B", "100B", "1T"];
@@ -122,7 +121,7 @@ fn chart(data: &[Coverage], relative: bool) -> String {
     let ticks = labels.len() - 1;
     for (i, label) in labels.iter().enumerate() {
         let y = 292. - 210. * i as f64 / ticks as f64;
-        writeln!(svg,r##"<path d="M60 {y}H458" stroke="#d4dfea"/><text x="51" y="{}" text-anchor="end" font-size="13" fill="#486077">{label}</text>"##,y+4.).unwrap();
+        writeln!(svg,r##"<path d="M60 {y}H458" stroke="#d4dfea"/><text x="51" y="{}" text-anchor="end" font-size="13">{label}</text>"##,y+4.).unwrap();
     }
     for (i, c) in data.iter().enumerate() {
         let ratio = c.covered / c.total;
