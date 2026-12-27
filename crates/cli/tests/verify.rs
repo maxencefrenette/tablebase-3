@@ -10,8 +10,7 @@ use shakmaty::{
 use std::{path::Path, time::Instant};
 use tablebase_probe::{
     Tablebase, Wdl,
-    dense::{CLASSES, address},
-    index::Indexed,
+    index::{Indexed, address},
     material::Material,
 };
 
@@ -140,20 +139,19 @@ fn verify_ep(tb: &Tablebase) {
     println!("Verified {count} legal en passant positions");
 }
 
-fn verify_four(tb: &Tablebase, id: usize) -> u64 {
-    let mat = CLASSES[id];
+fn verify_four(tb: &Tablebase, mat: Material<2>) -> u64 {
     // A reversible move stays in this material class. Cache observed
     // distances once, without the generator's reverse edges or queue.
     let mut distances = vec![ABSENT; mat.layout().len()];
     positions(mat, |pos| {
-        distances[address(pos.board(), pos.turn()).1] = distance(tb, &pos);
+        distances[address::<2>(pos.board(), pos.turn()).1] = distance(tb, &pos);
     });
     let mut count = 0;
     positions(mat, |pos| {
-        let actual = distances[address(pos.board(), pos.turn()).1];
+        let actual = distances[address::<2>(pos.board(), pos.turn()).1];
         let expected = by_moves(tb, &pos, |child| {
-            let (material, j) = address(child.board(), child.turn());
-            assert_eq!(material, id);
+            let (material, j) = address::<2>(child.board(), child.turn());
+            assert_eq!(material, mat);
             distances[j]
         });
         assert_eq!(actual, expected, "{pos:?}");
@@ -171,8 +169,8 @@ fn verify_native_tables() {
     verify_small(&tb);
     verify_ep(&tb);
     let mut total = 0;
-    for (id, mat) in CLASSES.iter().enumerate() {
-        let n = verify_four(&tb, id);
+    for mat in Material::<2>::classes() {
+        let n = verify_four(&tb, mat);
         total += n;
         eprintln!(
             "{} {n} in {:.1}s cumulative",

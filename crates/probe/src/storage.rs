@@ -1,70 +1,142 @@
-//! A four-man base plus individually selectable five-man sections.
-//! New sections group all king placements into packets. Legacy sections
-//! use two-bit row codes and independent zstd frames.
-//! Mapping the immutable file lets all match workers share its pages.
-use crate::{Tablebase, Wdl, distance};
+//! Flat archive of independent material records. The material key includes
+//! arity. Record headers contain three little-endian u32s (key, kind, size).
+//! The archive ends with a digest covering the headers and payloads.
 use crate::{
-    codec,
-    index::{Indexed, coordinates},
+    BYTES, Wdl, codec, dense,
+    index::{self, Indexed},
+    material::{Material, material_name},
+    rules,
 };
 use memmap2::Mmap;
-use shakmaty::{Board, Chess, Color, Position};
-use std::sync::atomic::{AtomicU64, Ordering};
+use shakmaty::{Board, Color, Color::*, Piece, Role::*};
 use std::{
     fs::File,
     io::{self, Write},
     ops::Range,
     path::Path,
-    sync::Mutex,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-type Material = crate::material::Material<3>;
+const MAGIC: &[u8; 8] = b"TBCLASS1";
+const SLIDER: u32 = 1;
+pub const DENSE: u32 = 2;
+pub const OUTCOMES: u32 = 3;
+pub const DISTANCES: u32 = 4;
+pub const BARE_KING: u32 = 5;
+pub const OVERHEAD: usize = MAGIC.len() + blake3::OUT_LEN;
 
-/// A row fixes all pieces except the normalized black king. Its 64
-/// placements need 16 bytes in the two-bit WDL plane.
-const ROW: usize = 16;
-const WDL_FRAME: usize = 8192;
-/// Number of slots covered by a WDL frame and its matching distance frame.
-const FRAME: usize = 4 * WDL_FRAME;
+pub(crate) fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid material archive")
+}
 
-pub const MAGIC: &[u8; 8] = b"TB5DTZ04";
-const CACHE: usize = 16 * 1024 * 1024 / FRAME;
+/// Stream records without retaining a second copy of the generated database.
+pub struct Writer<W> {
+    out: W,
+    hash: blake3::Hasher,
+}
+impl<W: Write> Writer<W> {
+    pub fn new(mut out: W) -> io::Result<Self> {
+        out.write_all(MAGIC)?;
+        Ok(Self {
+            out,
+            hash: blake3::Hasher::new(),
+        })
+    }
+    pub fn append(&mut self, records: &[u8]) -> io::Result<()> {
+        self.hash.update(records);
+        self.out.write_all(records)
+    }
+    pub fn finish(mut self) -> io::Result<()> {
+        self.out.write_all(self.hash.finalize().as_bytes())
+    }
+}
 
-struct Section {
-    material: Material,
+pub fn record_header(key: usize, kind: u32, size: usize) -> [u8; 12] {
+    [key as u32, kind, size as u32]
+        .map(u32::to_le_bytes)
+        .as_flattened()
+        .try_into()
+        .unwrap()
+}
+
+pub fn record(key: usize, kind: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + payload.len());
+    out.extend(record_header(key, kind, payload.len()));
+    out.extend_from_slice(payload);
+    out
+}
+
+enum Source {
+    Memory(Vec<u8>),
+    Mapped(Mmap),
+}
+impl Source {
+    fn records(&self) -> &[u8] {
+        match self {
+            Self::Memory(v) => v,
+            Self::Mapped(m) => &m[8..m.len() - 32],
+        }
+    }
+}
+
+pub(crate) enum Representation {
+    Draw,
+    Pawn(Option<Box<[OnceLock<Vec<u8>>; 64]>>),
+    Slider {
+        bits: Range<usize>,
+        plies: Option<Range<usize>>,
+    },
+    Dense(dense::Dense),
+    Packets(Box<Packets>),
+}
+
+pub(crate) struct Table {
+    pub key: usize,
+    pieces: Vec<Piece>,
+    pub repr: Representation,
+}
+
+enum Geometry {
+    Pair(Material<2>),
+    Triple(Material<3>),
+}
+pub(crate) struct Packets {
+    geometry: Geometry,
     wdl: Range<usize>,
-    rows: Vec<u8>,
-    outcomes: Option<codec::Outcomes>,
-    losses: Option<(Range<usize>, LossKind)>,
+    outcomes: codec::Outcomes,
+    pub losses: Option<(Range<usize>, codec::dtz::Distances)>,
 }
 
-enum LossKind {
-    Dense,
-    Packed,
-    Tiles(codec::dtz::Distances),
-}
-
-struct Blocks {
-    decoder: zstd::bulk::Decompressor<'static>,
-    slots: Vec<(usize, Vec<u8>)>,
+/// All representations share one material directory and one cache namespace.
+pub struct Tablebase {
+    source: Source,
+    tables: Vec<Option<Table>>,
+    max: usize,
+    masks: Mutex<codec::Cache>,
+    distances: Mutex<codec::dtz::Cache>,
+    pub(crate) wins: Memo,
+    wdl: Memo,
 }
 
 // A slot keeps the complete canonical address and result in one word.
 // A collision can only cause a miss, even with concurrent readers.
-struct Memo(Vec<AtomicU64>);
+pub(crate) struct Memo(Vec<AtomicU64>);
 
 impl Memo {
     fn new() -> Self {
         Self((0..16384).map(|_| AtomicU64::new(0)).collect())
     }
 
-    fn lookup(
+    pub(crate) fn lookup(
         &self,
-        material: Material,
+        key: usize,
         i: usize,
         compute: impl FnOnce() -> Option<u8>,
     ) -> Option<u8> {
-        let key = ((material.id() as u64) << 32) | i as u64;
+        let key = ((key as u64) << 32) | i as u64;
         let idx = key.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - self.0.len().ilog2());
         let slot = &self.0[idx as usize];
         let cached = slot.load(Ordering::Relaxed);
@@ -77,384 +149,353 @@ impl Memo {
     }
 }
 
-pub(crate) struct Archive {
-    file: Mmap,
-    sections: Vec<Option<Section>>,
-    blocks: Mutex<Blocks>,
-    cache: Mutex<codec::Cache>,
-    dtz: Mutex<codec::dtz::Cache>,
-    wins: Memo,
-    wdl: Memo,
-}
-
-fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid five-man archive")
-}
-
-fn word(bytes: &[u8], i: usize) -> Option<usize> {
-    Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?) as usize)
-}
-
-pub(crate) fn load(file: &File) -> io::Result<Tablebase> {
-    // SAFETY: generated files are published by atomic rename. Like Stockfish's
-    // other mapped data, the underlying file must remain immutable while in use.
-    let data = unsafe { Mmap::map(file)? };
-    let end = 12 + word(&data, 8).ok_or_else(invalid)?;
-    let mut base = distance::load(
-        data.get(12..end)
-            .and_then(|b| b.strip_prefix(distance::MAGIC))
-            .ok_or_else(invalid)?,
-    )?;
-    let classes = Material::classes();
-    let mut sections: Vec<Option<Section>> = (0..Material::IDS).map(|_| None).collect();
-    let mut pos = end;
-    while pos < data.len() {
-        let id = word(&data, pos).ok_or_else(invalid)?;
-        let Some(&material) = classes.iter().find(|m| m.id() == id) else {
-            return Err(invalid());
-        };
-        let Some(kind @ 0..=4) = word(&data, pos + 4) else {
-            return Err(invalid());
-        };
-        let len = word(&data, pos + 8).ok_or_else(invalid)?;
-        pos += 12;
-        let slots = material.layout().len();
-        let blocks = slots.div_ceil(FRAME);
-        let payload = data.get(pos..pos + len).ok_or_else(invalid)?;
-        if kind == 3 {
-            if sections[id].is_some() {
-                return Err(invalid());
+impl Tablebase {
+    /// Construct the base classes from the two slider bitmaps and optional plies.
+    pub fn from_sliders(bits: &[u8], plies: Option<&[u8]>) -> Self {
+        assert_eq!(bits.len(), BYTES);
+        assert!(plies.is_none_or(|d| d.len() == BYTES * 8));
+        let mut records = Vec::new();
+        for (i, role) in [Queen, Rook].into_iter().enumerate() {
+            let mut v = bits[i * BYTES / 2..(i + 1) * BYTES / 2].to_vec();
+            if let Some(d) = plies {
+                v.extend_from_slice(&d[i * BYTES * 4..(i + 1) * BYTES * 4])
             }
-            sections[id] = Some(Section {
-                material,
-                wdl: pos..pos + len,
-                rows: Vec::new(),
-                outcomes: Some(codec::Outcomes::load(material, payload)?),
-                losses: None,
-            });
-            pos += len;
-            continue;
+            records.extend(record(Material::new([role.of(White)]).key(), SLIDER, &v));
         }
-        if kind == 4 {
-            let section = sections[id].as_mut().ok_or_else(invalid)?;
-            if section.losses.is_some()
-                || !section
-                    .outcomes
-                    .as_ref()
-                    .is_some_and(codec::Outcomes::has_losses)
-            {
-                return Err(invalid());
-            }
-            let dist = codec::dtz::Distances::load(payload, slots / codec::SIDE)?;
-            section.losses = Some((pos..pos + len, LossKind::Tiles(dist)));
-            pos += len;
-            continue;
-        }
-        if word(payload, 0) != Some(4 * (blocks + 1)) {
+        Self::from_records(records).expect("valid slider tables")
+    }
+    pub fn records(&self) -> &[u8] {
+        self.source.records()
+    }
+    pub(crate) fn bytes(&self, range: &Range<usize>) -> &[u8] {
+        &self.records()[range.clone()]
+    }
+    /// Load an in-memory sequence of records produced by the generator.
+    pub fn from_records(records: Vec<u8>) -> io::Result<Self> {
+        Self::parse(Source::Memory(records))
+    }
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let mut out = Writer::new(File::create_new(path)?)?;
+        out.append(self.records())?;
+        out.finish()
+    }
+    /// Replace archives by atomic rename. Never modify a mapped file in place.
+    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        let f = File::open(path)?;
+        if f.metadata()?.len() < OVERHEAD as u64 {
             return Err(invalid());
         }
-        // A damaged directory must not redirect probes into other frames.
-        let mut prev = 4 * (blocks + 1);
-        for i in 1..=blocks {
-            let next = word(payload, 4 * i).ok_or_else(invalid)?;
-            if next <= prev || next > len {
-                return Err(invalid());
-            }
-            prev = next;
+        // SAFETY: the database is immutable for the lifetime of its readers.
+        let data = unsafe { Mmap::map(&f)? };
+        let (body, digest) = data.split_at(data.len() - 32);
+        if !body.starts_with(MAGIC) || blake3::hash(&body[8..]).as_bytes() != digest {
+            return Err(invalid());
         }
-        let range = pos..pos + len;
-        if kind != 0 {
-            if prev != len {
-                return Err(invalid());
-            }
-            let section = sections[id].as_mut().ok_or_else(invalid)?;
-            if section.outcomes.is_some()
-                || section
-                    .losses
-                    .replace((
-                        range,
-                        if kind == 2 {
-                            LossKind::Packed
-                        } else {
-                            LossKind::Dense
+        Self::parse(Source::Mapped(data))
+    }
+
+    fn parse(source: Source) -> io::Result<Self> {
+        let data = source.records();
+        let mut tables: Vec<Option<Table>> = (0..Material::<3>::END).map(|_| None).collect();
+        let pairs = Material::<2>::classes();
+        let triples = Material::<3>::classes();
+        let mut max = 3;
+        let mut pos = 0;
+        while pos < data.len() {
+            let header = data.get(pos..pos + 12).ok_or_else(invalid)?;
+            let word = |n: usize| u32::from_le_bytes(header[n..n + 4].try_into().unwrap());
+            let (key, kind, len) = (word(0) as usize, word(4), word(8) as usize);
+            pos += 12;
+            let range = pos..pos.checked_add(len).ok_or_else(invalid)?;
+            let payload = data.get(range.clone()).ok_or_else(invalid)?;
+            let entry = tables.get_mut(key).ok_or_else(invalid)?;
+            if kind == DISTANCES {
+                let Some(Table {
+                    repr: Representation::Packets(p),
+                    ..
+                }) = entry
+                else {
+                    return Err(invalid());
+                };
+                if p.losses.is_some() || !p.outcomes.has_losses() {
+                    return Err(invalid());
+                }
+                let slots = match p.geometry {
+                    Geometry::Pair(m) => m.layout().len(),
+                    Geometry::Triple(m) => m.layout().len(),
+                };
+                p.losses = Some((
+                    range,
+                    codec::dtz::Distances::load(payload, slots / codec::SIDE)?,
+                ));
+            } else {
+                if entry.is_some() {
+                    return Err(invalid());
+                }
+                let (pieces, repr) = if kind == SLIDER {
+                    let mat = [Queen, Rook]
+                        .map(|r| Material::new([r.of(White)]))
+                        .into_iter()
+                        .find(|m| m.key() == key)
+                        .ok_or_else(invalid)?;
+                    let mid = pos + BYTES / 2;
+                    let plies = match len {
+                        n if n == BYTES / 2 => None,
+                        n if n == BYTES / 2 + BYTES * 4 => Some(mid..range.end),
+                        _ => return Err(invalid()),
+                    };
+                    (
+                        mat.with_kings(),
+                        Representation::Slider {
+                            bits: pos..mid,
+                            plies,
                         },
-                    ))
-                    .is_some()
+                    )
+                } else if let Some(&mat) = pairs.iter().find(|m| m.key() == key) {
+                    (
+                        mat.with_kings(),
+                        load_class(mat, Geometry::Pair(mat), kind, range, payload)?,
+                    )
+                } else if let Some(&mat) = triples.iter().find(|m| m.key() == key) {
+                    (
+                        mat.with_kings(),
+                        load_class(mat, Geometry::Triple(mat), kind, range, payload)?,
+                    )
+                } else {
+                    return Err(invalid());
+                };
+                max = max.max(pieces.len());
+                *entry = Some(Table { key, pieces, repr });
+            }
+            pos += len;
+        }
+        let mut dtz = true;
+        for role in [Queen, Rook] {
+            let key = Material::new([role.of(White)]).key();
+            let Some(Table {
+                repr: Representation::Slider { plies, .. },
+                ..
+            }) = &tables[key]
+            else {
+                return Err(invalid());
+            };
+            dtz &= plies.is_some();
+        }
+        for t in tables.iter().flatten() {
+            if let Representation::Packets(p) = &t.repr
+                && p.outcomes.has_losses() != p.losses.is_some()
             {
                 return Err(invalid());
             }
-        } else if sections[id].is_some() {
-            return Err(invalid());
-        } else {
-            let n = slots / (4 * ROW) / 4;
-            let rows = zstd::bulk::decompress(&payload[prev..], n)?;
-            if rows.len() != n {
-                return Err(invalid());
-            }
-            sections[id] = Some(Section {
-                rows,
-                outcomes: None,
-                material,
-                wdl: range,
-                losses: None,
-            });
         }
-        pos += len;
+        // These exact classes require no payload. Pawn distances use the
+        // slider tables for promotion and are initialized on demand.
+        for role in [None, Some(Pawn), Some(Knight), Some(Bishop)] {
+            let (key, pieces) = if let Some(r) = role {
+                let m = Material::new([r.of(White)]);
+                (m.key(), m.with_kings())
+            } else {
+                (0, Material::new([]).with_kings())
+            };
+            let repr = if role == Some(Pawn) {
+                Representation::Pawn(
+                    dtz.then(|| Box::new(std::array::from_fn(|_| OnceLock::new()))),
+                )
+            } else {
+                Representation::Draw
+            };
+            tables[key] = Some(Table { key, pieces, repr });
+        }
+        Ok(Self {
+            source,
+            tables,
+            max,
+            masks: Mutex::new(codec::Cache::new()),
+            distances: Mutex::default(),
+            wins: Memo::new(),
+            wdl: Memo::new(),
+        })
     }
-    if pos == end {
-        return Err(invalid());
+
+    pub fn max_pieces(&self) -> usize {
+        self.max
     }
-    base.archive = Some(Archive {
-        file: data,
-        sections,
-        cache: Mutex::new(codec::Cache::new()),
-        dtz: Mutex::default(),
-        wins: Memo::new(),
-        wdl: Memo::new(),
-        blocks: Mutex::new(Blocks {
-            decoder: zstd::bulk::Decompressor::new()?,
-            slots: (0..CACHE).map(|_| (usize::MAX, Vec::new())).collect(),
-        }),
-    });
-    Ok(base)
-}
-
-#[derive(Debug, PartialEq)]
-enum Row {
-    Uniform(u8),
-    Mixed(usize),
-}
-
-// Count two-bit codes before a slot. A set high bit means a loss (10)
-// or a mixed row (11). Each row and row index is a whole number of words.
-fn rank(codes: &[u8], end: usize, code: u8) -> usize {
-    let matches = |x: u64| {
-        let low = if code == 3 { x } else { !x };
-        (low & (x >> 1) & 0x5555_5555_5555_5555).count_ones()
-    };
-    let (prefix, tail) = codes.split_at(end / 32 * 8);
-    let mut count: u32 = prefix
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|&b| matches(u64::from_le_bytes(b)))
-        .sum();
-    if !end.is_multiple_of(32) {
-        let mask = (1u64 << (2 * (end % 32))) - 1;
-        count += matches(u64::from_le_bytes(tail[..8].try_into().unwrap()) & mask);
+    pub fn material_classes(&self) -> Vec<Vec<Piece>> {
+        self.tables
+            .iter()
+            .flatten()
+            .map(|t| t.pieces.clone())
+            .collect()
     }
-    count as usize
-}
-
-fn row(rows: &[u8], byte: usize) -> Row {
-    let index = byte / ROW;
-    let code = (rows[index / 4] >> (2 * (index % 4))) & 3;
-    if code != 3 {
-        return Row::Uniform(code);
-    }
-    let base = byte / WDL_FRAME * WDL_FRAME;
-    let start = base / (4 * ROW);
-    let mixed = rank(&rows[start..], index % (WDL_FRAME / ROW), 3);
-    Row::Mixed(base + mixed * ROW + byte % ROW)
-}
-
-// Position in the matching DTZ frame. Whole losing rows precede the
-// individual losses in the mixed WDL stream. Both ranks are frame-local.
-fn loss_rank<'a>(rows: &[u8], i: usize, mixed: impl FnOnce() -> Option<&'a [u8]>) -> Option<usize> {
-    let width = 4 * ROW;
-    match row(rows, i / 4) {
-        Row::Uniform(2) => Some(rank(rows, i / width, 2) * width + i % width),
-        Row::Uniform(_) => None,
-        Row::Mixed(byte) => {
-            let data = mixed()?;
-            if (data.get(byte)? >> (2 * (i % 4))) & 3 != 2 {
-                return None;
-            }
-            Some(rank(rows, rows.len() * 4, 2) * width + rank(data, 4 * byte + i % 4, 2))
+    /// Expose per-class payloads to benchmark coverage and change detection.
+    pub fn visit_payloads(&self, mut visit: impl FnMut(&str, &[u8], Option<&[u8]>)) {
+        for t in self.tables.iter().flatten() {
+            let (w, d): (&[u8], Option<&[u8]>) = match &t.repr {
+                Representation::Draw => (&[], None),
+                Representation::Pawn(c) => (&[], c.as_ref().map(|_| &[][..])),
+                Representation::Slider { bits, plies } => {
+                    (self.bytes(bits), plies.as_ref().map(|r| self.bytes(r)))
+                }
+                Representation::Dense(t) => (&t.bits, Some(&t.losses.plies)),
+                Representation::Packets(p) => (
+                    self.bytes(&p.wdl),
+                    p.losses.as_ref().map(|(r, _)| self.bytes(r)),
+                ),
+            };
+            visit(&material_name(&t.pieces), w, d);
         }
     }
-}
-
-impl Archive {
-    // Cached answers may hide probes into other material classes. Reuse
-    // them within one trace, then rediscover dependencies in the next.
-    // Decoded masks and distances have no such side effects.
     pub(crate) fn clear_memos(&self) {
         for entry in self.wdl.0.iter().chain(&self.wins.0) {
-            entry.store(0, Ordering::Relaxed);
+            entry.store(0, Ordering::Relaxed)
         }
     }
 
-    pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
-        let mut output = File::create_new(path)?;
-        output.set_len(self.file.len() as u64)?;
-        output.write_all(&self.file)
+    pub(crate) fn locate(&self, board: &Board, turn: Color) -> Option<(&Table, usize)> {
+        let (key, i) = match board.occupied().count() {
+            2 => (0, 0),
+            3 => {
+                let sq = (board.occupied() ^ board.kings()).single_square()?;
+                let mat = Material::new([board.role_at(sq)?.of(White)]);
+                (
+                    mat.key(),
+                    crate::index(board, turn).unwrap_or(0) % (BYTES * 4),
+                )
+            }
+            4 => {
+                let (m, i) = index::address::<2>(board, turn);
+                (m.key(), i)
+            }
+            5 => {
+                let (m, i) = index::address::<3>(board, turn);
+                (m.key(), i)
+            }
+            _ => return None,
+        };
+        Some((self.tables.get(key)?.as_ref()?, i))
     }
 
-    pub(crate) fn classes(&self) -> impl Iterator<Item = Material> + '_ {
-        self.sections.iter().flatten().map(|s| s.material)
-    }
-
-    pub(crate) fn visit(&self, mut visit: impl FnMut(&str, &[u8], Option<&[u8]>)) {
-        for s in self.sections.iter().flatten() {
-            visit(
-                &s.material.name(),
-                &self.file[s.wdl.clone()],
-                s.losses.as_ref().map(|(r, _)| &self.file[r.clone()]),
-            );
-        }
-    }
-
-    fn locate(&self, board: &Board, turn: Color) -> Option<(&Section, usize)> {
-        let (mat, p, kings, side) = coordinates::<3>(board, turn);
-        let section = self.sections.get(mat.id())?.as_ref()?;
-        Some((section, mat.layout().index(p, kings, side)))
-    }
-
-    pub(crate) fn wdl(&self, tb: &Tablebase, board: &Board, turn: Color) -> Option<Wdl> {
-        let (s, i) = self.locate(board, turn)?;
-        if let Some(outcomes) = &s.outcomes {
-            let code = self.wdl.lookup(s.material, i, || {
-                self.lookup(tb, board, turn, s, i, outcomes)
-                    .map(|v| match v {
-                        Wdl::Draw => 0,
+    pub(crate) fn lookup(&self, board: &Board, turn: Color) -> Option<Wdl> {
+        let (t, i) = self.locate(board, turn)?;
+        match &t.repr {
+            Representation::Draw => Some(Wdl::Draw),
+            Representation::Pawn(_) => {
+                rules::probe_kpk(board.white(), board.black(), board.pawns(), turn)
+            }
+            Representation::Slider { bits, .. } => {
+                Some(if self.bytes(bits)[i / 8] & (1 << (i % 8)) == 0 {
+                    Wdl::Draw
+                } else if i % 2 == 0 {
+                    Wdl::Win
+                } else {
+                    Wdl::Loss
+                })
+            }
+            Representation::Dense(d) => Some(dense::read(&d.bits, i)),
+            Representation::Packets(p) => {
+                let code = self.wdl.lookup(t.key, i, || {
+                    let result = match p.geometry {
+                        Geometry::Pair(m) => p.resolve(self, board, turn, m, i),
+                        Geometry::Triple(m) => p.resolve(self, board, turn, m, i),
+                    }?;
+                    Some(match result {
                         Wdl::Win => 1,
                         Wdl::Loss => 2,
+                        Wdl::Draw => 0,
                     })
-            })?;
-            return Some(match code {
-                0 => Wdl::Draw,
-                1 => Wdl::Win,
-                _ => Wdl::Loss,
-            });
-        }
-        let code = match row(&s.rows, i / 4) {
-            Row::Uniform(value) => value,
-            Row::Mixed(offset) => {
-                let mut cache = self.blocks.lock().unwrap();
-                let data = self.frame(&mut cache, &s.wdl, offset / WDL_FRAME, WDL_FRAME)?;
-                (data.get(offset % WDL_FRAME)? >> (2 * (i % 4))) & 3
+                })?;
+                Some(match code {
+                    1 => Wdl::Win,
+                    2 => Wdl::Loss,
+                    _ => Wdl::Draw,
+                })
             }
-        };
-        match code {
-            0 => Some(Wdl::Draw),
-            1 => Some(Wdl::Win),
-            2 => Some(Wdl::Loss),
+        }
+    }
+    pub(crate) fn loss_at(&self, t: &Table, i: usize) -> Option<u8> {
+        match &t.repr {
+            Representation::Dense(d) => Some(d.losses.get(&d.bits, i)),
+            Representation::Packets(p) => match p.geometry {
+                Geometry::Pair(m) => p.loss(self, m, i),
+                Geometry::Triple(m) => p.loss(self, m, i),
+            },
             _ => None,
         }
     }
+}
 
-    fn lookup(
+fn load_class<const N: usize>(
+    mat: Material<N>,
+    geometry: Geometry,
+    kind: u32,
+    range: Range<usize>,
+    data: &[u8],
+) -> io::Result<Representation>
+where
+    Material<N>: Indexed<N>,
+{
+    match kind {
+        DENSE => Ok(Representation::Dense(dense::Dense::load(
+            data,
+            mat.layout().len(),
+        )?)),
+        OUTCOMES | BARE_KING => Ok(Representation::Packets(Box::new(Packets {
+            geometry,
+            wdl: range,
+            outcomes: codec::Outcomes::load(mat, data, kind == BARE_KING)?,
+            losses: None,
+        }))),
+        _ => Err(invalid()),
+    }
+}
+
+impl Packets {
+    fn resolve<const N: usize>(
         &self,
         tb: &Tablebase,
         board: &Board,
         turn: Color,
-        s: &Section,
+        mat: Material<N>,
         i: usize,
-        outcomes: &codec::Outcomes,
-    ) -> Option<Wdl> {
-        let data = &self.file[s.wdl.clone()];
+    ) -> Option<Wdl>
+    where
+        Material<N>: Indexed<N>,
+    {
+        let data = tb.bytes(&self.wdl);
+        let outcomes = &self.outcomes;
         if outcomes.bare() && board.by_color(turn).count() == 1 {
-            return codec::bare_king(tb, board, turn, outcomes.quiet_result(data, i), |child| {
-                let (_, index) = self.locate(child, !turn)?;
-                Some(outcomes.lookup(data, &self.cache, s.material, index)?.0)
+            return rules::bare_king(tb, board, turn, outcomes.quiet_result(data, i), |child| {
+                let (_, j) = index::address::<N>(child, !turn);
+                Some(outcomes.lookup(data, &tb.masks, mat, j)?.0)
             });
         }
-        let (mut value, flags) = outcomes.lookup(data, &self.cache, s.material, i)?;
+        let (mut value, flags) = outcomes.lookup(data, &tb.masks, mat, i)?;
         if flags & codec::CAPTURES != 0 {
-            value = codec::captures(tb, board, turn, value)?;
+            value = rules::captures(tb, board, turn, value)?
         }
         if value != Wdl::Win
             && flags & codec::PUSH != 0
-            && outcomes.pawn_win(data, &self.cache, board, turn)?
+            && rules::pawn_win(board, turn, |child| {
+                let (_, j) = index::address::<N>(child, !turn);
+                Some(outcomes.masks_at(data, &tb.masks, mat, j)?.0 == codec::FULL)
+            })?
         {
             return Some(Wdl::Win);
         }
         Some(value)
     }
-
-    // Reconstructing a win can require many losing child packets. Reuse
-    // the exact answer on repeated probes of the same canonical position.
-    pub(crate) fn winning(
-        &self,
-        pos: &Chess,
-        compute: impl FnOnce() -> Option<i32>,
-    ) -> Option<i32> {
-        let (section, i) = self.locate(pos.board(), pos.turn())?;
-        section.losses.as_ref()?;
-        if pos.legal_ep_square().is_some() {
-            return compute();
-        }
-        self.wins
-            .lookup(section.material, i, || u8::try_from(compute()?).ok())
-            .map(i32::from)
-    }
-
-    pub(crate) fn loss_plies(&self, board: &Board, turn: Color) -> Option<u8> {
-        let (s, i) = self.locate(board, turn)?;
-        let (range, kind) = s.losses.as_ref()?;
-        if let LossKind::Tiles(dist) = kind {
-            return self.dtz.lock().unwrap().lookup(
-                dist,
-                &self.file[range.clone()],
-                s.material,
-                i,
-                || {
-                    s.outcomes.as_ref()?.losses(
-                        &self.file[s.wdl.clone()],
-                        &self.cache,
-                        s.material,
-                        i / codec::SIDE,
-                    )
-                },
-            );
-        }
-        let packed = matches!(kind, LossKind::Packed);
-        let block = i / FRAME;
-        let mut cache = self.blocks.lock().unwrap();
-        let mut offset = i % FRAME;
-        if packed {
-            let size = WDL_FRAME / (4 * ROW);
-            let start = block * size;
-            let rows = &s.rows[start..(start + size).min(s.rows.len())];
-            offset = loss_rank(rows, offset, || {
-                self.frame(&mut cache, &s.wdl, block, WDL_FRAME)
-            })?;
-        }
-        let data = self.frame(&mut cache, range, block, FRAME)?;
-        if !packed && data.len() != FRAME {
-            return None;
-        }
-        data.get(offset).copied().filter(|&d| d <= 100)
-    }
-
-    fn frame<'a>(
-        &self,
-        cache: &'a mut Blocks,
-        range: &Range<usize>,
-        block: usize,
-        width: usize,
-    ) -> Option<&'a [u8]> {
-        let bytes = &self.file[range.clone()];
-        let start = word(bytes, 4 * block)?;
-        let tag = range.start + start;
-        let slot = tag.wrapping_mul(0x9E3779B1) >> (32 - CACHE.ilog2()) & (CACHE - 1);
-        let Blocks { decoder, slots } = cache;
-        let (last, buf) = &mut slots[slot];
-        if *last != tag {
-            let end = word(bytes, 4 * block + 4)?;
-            *last = usize::MAX;
-            buf.clear();
-            buf.reserve_exact(width);
-            let decoded = decoder
-                .decompress_to_buffer(bytes.get(start..end)?, &mut *buf)
-                .ok()?;
-            if decoded > width || (width == WDL_FRAME && !decoded.is_multiple_of(ROW)) {
-                return None;
-            }
-            *last = tag;
-        }
-        Some(buf)
+    fn loss<const N: usize>(&self, tb: &Tablebase, mat: Material<N>, i: usize) -> Option<u8>
+    where
+        Material<N>: Indexed<N>,
+    {
+        let (range, dist) = self.losses.as_ref()?;
+        tb.distances
+            .lock()
+            .unwrap()
+            .lookup(dist, tb.bytes(range), mat, i, || {
+                self.outcomes
+                    .losses(tb.bytes(&self.wdl), &tb.masks, mat, i / codec::SIDE)
+            })
     }
 }
 
@@ -463,71 +504,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_loss_ranks_match_both_streams() {
-        // Include a partial final frame, all offsets within a word and
-        // boundaries between a whole loss row and a mixed one.
-        for n in [32, 96, WDL_FRAME / ROW] {
-            let mut rows = vec![0; n / 4];
-            let mut mixed = Vec::new();
-            let mut complete = Vec::new();
-            let mut partial = Vec::new();
-            for i in 0..n {
-                let code = (i * 5 / 3 % 4) as u8;
-                rows[i / 4] |= code << (2 * (i % 4));
-                if code == 2 {
-                    complete.extend(i * 64..(i + 1) * 64);
-                } else if code == 3 {
-                    let mut row = [0; ROW];
-                    for j in 0..64 {
-                        let wdl = ((i + 2 * j) % 3) as u8;
-                        row[j / 4] |= wdl << (2 * (j % 4));
-                        if wdl == 2 {
-                            partial.push(i * 64 + j);
-                        }
-                    }
-                    mixed.extend(row);
-                }
-            }
-            let mut expected = vec![None; n * 64];
-            for (j, i) in complete.into_iter().enumerate() {
-                assert_eq!(loss_rank(&rows, i, || panic!("read mixed rows")), Some(j));
-                expected[i] = Some(j);
-            }
-            let base = expected.iter().flatten().count();
-            for (j, i) in partial.into_iter().enumerate() {
-                expected[i] = Some(base + j);
-                assert_eq!(loss_rank(&rows, i, || Some(&[])), None);
-            }
-            for (i, want) in expected.into_iter().enumerate() {
-                assert_eq!(loss_rank(&rows, i, || Some(&mixed)), want);
-            }
-        }
-    }
-
-    #[test]
-    fn mixed_row_ranks_restart_in_each_frame() {
-        let mut rows = vec![0u8; WDL_FRAME / ROW / 4 * 3];
-        for i in 0..rows.len() * 4 {
-            let code = if i % 5 < 2 { 3 } else { (i % 3) as u8 };
-            rows[i / 4] |= code << (2 * (i % 4));
-        }
-        let mut next = 0;
-        for i in 0..rows.len() * 4 {
-            let pos = i * ROW;
-            if pos.is_multiple_of(WDL_FRAME) {
-                next = pos;
-            }
-            for byte in [0, ROW - 1] {
-                let expected = if i % 5 < 2 {
-                    Row::Mixed(next + byte)
-                } else {
-                    Row::Uniform((i % 3) as u8)
-                };
-                assert_eq!(row(&rows, pos + byte), expected);
-            }
-            if i % 5 < 2 {
-                next += ROW;
-            }
-        }
+    fn invalid_records_are_rejected() {
+        let base = Tablebase::from_sliders(&[0; BYTES], None);
+        let records = base.records();
+        let rejects =
+            |extra: &[u8]| assert!(Tablebase::from_records([records, extra].concat()).is_err());
+        rejects(records);
+        rejects(&[0]);
+        let m = Material::new([Rook.of(White), Rook.of(Black)]);
+        rejects(&record(m.key(), DISTANCES, &[]));
+        rejects(&record(m.key(), 99, &[]));
+        rejects(&record(usize::MAX, DENSE, &[]));
+        rejects(&record_header(m.key(), DENSE, 8));
     }
 }

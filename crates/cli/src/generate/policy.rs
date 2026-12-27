@@ -14,9 +14,31 @@ const DTZ: &[&str] = &[
     "KRBvKQ", "KRBvKR", "KRNvKQ", "KRNvKR", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
 ];
 
+/// The format is selected before solving, since omitted wins require
+/// tracking which pawn advances achieve the final outcome.
+#[derive(Clone, Copy)]
+pub(super) enum Encoding {
+    Dense,
+    Packets(Policy),
+}
+impl Encoding {
+    pub fn select<const N: usize>(mat: Material<N>) -> Self {
+        // Small classes fit in memory. Override individual materials here.
+        if N <= 2 {
+            Self::Dense
+        } else {
+            Self::Packets(Policy::for_material(mat))
+        }
+    }
+    pub fn pawn_rule(self) -> bool {
+        matches!(self,Self::Packets(p) if p.pawn_rule)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Policy {
     pub sides: usize,
+    pub capture_rule: bool,
     pub king_rule: bool,
     pub pawn_rule: bool,
     pub dtz_tile_budget: Option<u32>,
@@ -24,13 +46,14 @@ pub(super) struct Policy {
 
 impl Policy {
     pub fn for_material<const N: usize>(mat: Material<N>) -> Self {
-        let dtz = DTZ.contains(&mat.name().as_str());
+        let dtz = N <= 2 || DTZ.contains(&mat.name().as_str());
         let bare = mat.pieces().iter().all(|p| p.color == White);
         // Keep rook endings in a single lookup. In minor-piece endings a
         // pawn advance can replace a stored win with a loss-mask lookup.
         let rooks = mat.pieces().iter().filter(|p| p.role == Rook).count();
         Self {
             sides: if bare && !dtz { 1 } else { 2 },
+            capture_rule: true,
             king_rule: dtz && rooks < 2,
             pawn_rule: dtz
                 && mat.pawns() != 0

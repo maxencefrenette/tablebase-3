@@ -5,9 +5,12 @@ use tablebase_3::{Tablebase, Wdl::*};
 fn round_trip() {
     let path = std::env::temp_dir().join(format!("tb3-{}.wdl", std::process::id()));
     tablebase_3::generate().save(&path).unwrap();
-    assert_eq!(path.metadata().unwrap().len(), 8 + 20 * 1024);
+    assert_eq!(path.metadata().unwrap().len(), 8 + 2 * 12 + 20 * 1024 + 32);
     let tb = Tablebase::load(&path).unwrap();
-    std::fs::write(&path, b"bad").unwrap();
+    // Keep the live mapping immutable when publishing a broken replacement.
+    let replacement = path.with_extension("bad");
+    std::fs::write(&replacement, b"bad").unwrap();
+    std::fs::rename(replacement, &path).unwrap();
     assert!(Tablebase::load(&path).is_err());
     std::fs::remove_file(path).unwrap();
 
@@ -35,7 +38,7 @@ fn round_trip() {
             .unwrap();
         assert_eq!(tb.probe_wdl(&pos), Ok(result), "{fen}");
         // WDL alone tells us that a draw has DTZ zero. A decisive
-        // result needs distance data, absent from this legacy file.
+        // result needs distance data, absent from a WDL-only archive.
         assert_eq!(tb.probe_dtz(&pos), (result == Draw).then_some(0), "{fen}");
     }
     assert!(tb.probe_wdl(&Chess::default()).is_err());
@@ -122,7 +125,9 @@ fn four_man_round_trip() {
     let mut bytes = std::fs::read(&path).unwrap();
     assert!(bytes.len() < 47_534_088);
     *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(&path, bytes).unwrap();
+    let replacement = path.with_extension("bad");
+    std::fs::write(&replacement, bytes).unwrap();
+    std::fs::rename(replacement, &path).unwrap();
     assert!(Tablebase::load(&path).is_err());
     std::fs::remove_file(path).unwrap();
 

@@ -1,9 +1,10 @@
 //! Train one entropy model per material and side to move. All predictions
 //! are lossless: a packet records the differences needed on legal squares.
-use super::policy::Policy;
-use std::io;
+use super::policy::{Encoding, Policy};
+use std::io::{self, Write};
+use tablebase_probe::storage;
 use tablebase_probe::{codec::*, index::Indexed};
-type Material = tablebase_probe::material::Material<3>;
+use tablebase_probe::{material::Material, rules::by_king};
 
 #[derive(Clone, Copy)]
 struct Symbol {
@@ -114,24 +115,27 @@ impl Packets {
     fn record(&mut self, tag: u8, before: usize) -> io::Result<()> {
         let len = self.bytes.len() - before;
         let code = u16::try_from((len << 4) | usize::from(tag))
-            .map_err(|_| io::Error::other("five-man packet exceeds 4095 bytes"))?;
+            .map_err(|_| io::Error::other("class packet exceeds 4095 bytes"))?;
         self.directory.extend_from_slice(&code.to_le_bytes());
         Ok(())
     }
 
-    fn finish(mut self, mat: Material, kind: u32, out: &mut Vec<u8>) -> io::Result<()> {
+    fn finish<const N: usize>(
+        mut self,
+        mat: Material<N>,
+        kind: u32,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()>
+    where
+        Material<N>: Indexed<N>,
+    {
         self.header.extend_from_slice(&self.directory);
         let header = zstd::bulk::compress(&self.header, 10)?;
-        let size = 4 + header.len() + self.bytes.len() + 32;
-        out.extend_from_slice(&(mat.id() as u32).to_le_bytes());
-        out.extend_from_slice(&kind.to_le_bytes());
-        out.extend_from_slice(&(size as u32).to_le_bytes());
-        let start = out.len();
+        let size = 4 + header.len() + self.bytes.len();
+        out.extend(storage::record_header(mat.key(), kind, size));
         out.extend_from_slice(&(header.len() as u32).to_le_bytes());
         out.extend_from_slice(&header);
         out.extend_from_slice(&self.bytes);
-        let digest = blake3::hash(&out[start..]);
-        out.extend_from_slice(digest.as_bytes());
         Ok(())
     }
 }
@@ -300,41 +304,18 @@ fn change_cost(x: u64) -> u32 {
     }
 }
 
-// A legal loss with fewer than 100 plies left proves a win for
-// adjacent placements of the other king, if a quiet move can reach it.
-// Skip the whole packet at the horizon and on diagonal stabilizers.
-fn by_king(others: &[u8], side: usize) -> Plane {
-    let expand = |mask: u64| {
-        let left = (mask >> 1) & 0x7f7f7f7f7f7f7f7f;
-        let right = (mask << 1) & 0xfefefefefefefefe;
-        let wide = mask | left | right;
-        left | right | (wide << 8) | (wide >> 8)
-    };
-    let mut rows = [0u64; 64];
-    for (i, &v) in others.iter().enumerate() {
-        if v == 201 {
-            return [0; 64];
-        }
-        if v & 1 != 0 && v != super::ILLEGAL {
-            if side == 1 {
-                rows[i / 64] |= 1u64 << (i % 64);
-            } else {
-                rows[i % 64] |= 1u64 << (i / 64);
-            }
-        }
-    }
-    rows.map(expand)
-}
-
-fn packet(
+fn packet<const N: usize>(
     data: &[u8],
     resets: &[u64],
-    mat: Material,
+    mat: Material<N>,
     number: usize,
     flags: u8,
     tokens: &mut Tokens,
     prices: Option<&Prices>,
-) -> u8 {
+) -> u8
+where
+    Material<N>: Indexed<N>,
+{
     let values = &data[number * SIDE..][..SIDE];
     let resets = &resets[number * 64..];
     let side = number % 2;
@@ -398,7 +379,16 @@ fn packet(
     }
 }
 
-fn choose(data: &[u8], resets: &[u64], mat: Material, side: usize, policy: Policy) -> (u8, Prices) {
+fn choose<const N: usize>(
+    data: &[u8],
+    resets: &[u64],
+    mat: Material<N>,
+    side: usize,
+    policy: Policy,
+) -> (u8, Prices)
+where
+    Material<N>: Indexed<N>,
+{
     let mut best = f64::INFINITY;
     let mut winner = (0, Histogram::new(0));
     let mut tokens = Tokens::default();
@@ -413,6 +403,9 @@ fn choose(data: &[u8], resets: &[u64], mat: Material, side: usize, policy: Polic
         KING | CAPTURES,
         KING | CAPTURES | TRANSPOSE,
     ] {
+        if !policy.capture_rule && flags & CAPTURES != 0 {
+            continue;
+        }
         if !policy.king_rule && flags & KING != 0 {
             continue;
         }
@@ -447,12 +440,29 @@ fn choose(data: &[u8], resets: &[u64], mat: Material, side: usize, policy: Polic
     (winner.0, Prices::learn(winner.1))
 }
 
-pub(super) fn section(
-    mat: Material,
-    policy: Policy,
+pub(super) fn class<const N: usize>(
+    encoding: Encoding,
+    mat: Material<N>,
     data: &[u8],
     resets: &[u64],
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Vec<u8>>
+where
+    Material<N>: Indexed<N>,
+{
+    let Encoding::Packets(policy) = encoding else {
+        // Illegal positions are never queried. Store them as draws so
+        // they cannot contribute to the rank of a subsequent real loss.
+        let mut out = zstd::stream::write::Encoder::new(Vec::new(), 19)?;
+        out.include_checksum(true)?;
+        out.write_all(&super::pack_wdl(data))?;
+        let losses: Vec<_> = data
+            .iter()
+            .filter(|&&v| v != super::ILLEGAL && v & 1 != 0)
+            .map(|v| v / 2)
+            .collect();
+        out.write_all(&losses)?;
+        return Ok(storage::record(mat.key(), storage::DENSE, &out.finish()?));
+    };
     let mut out = Vec::new();
     wdl(data, resets, mat, policy, &mut out)?;
     if let Some(budget) = policy.dtz_tile_budget {
@@ -461,13 +471,16 @@ pub(super) fn section(
     Ok(out)
 }
 
-fn wdl(
+fn wdl<const N: usize>(
     data: &[u8],
     resets: &[u64],
-    mat: Material,
+    mat: Material<N>,
     policy: Policy,
     out: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    Material<N>: Indexed<N>,
+{
     let mut packs = Packets::default();
     for side in 0..policy.sides {
         let (flags, prices) = choose(data, resets, mat, side, policy);
@@ -487,7 +500,15 @@ fn wdl(
             packs.push(tag, &encoder, &tokens.0[range])?;
         }
     }
-    packs.finish(mat, 3, out)
+    packs.finish(
+        mat,
+        if policy.sides == 1 {
+            storage::BARE_KING
+        } else {
+            storage::OUTCOMES
+        },
+        out,
+    )
 }
 
 use dtz::{KEYS, PACKED, SPLIT, SYMBOLS, tiles, walk};
@@ -577,7 +598,15 @@ fn visit_tile(
     .unwrap();
 }
 
-fn distances(data: &[u8], mat: Material, budget: u32, out: &mut Vec<u8>) -> io::Result<()> {
+fn distances<const N: usize>(
+    data: &[u8],
+    mat: Material<N>,
+    budget: u32,
+    out: &mut Vec<u8>,
+) -> io::Result<()>
+where
+    Material<N>: Indexed<N>,
+{
     // Count once, then encode one tile at a time. Keeping every intermediate
     // symbol and context would cost up to 800 MB per generation worker.
 
@@ -621,7 +650,7 @@ fn distances(data: &[u8], mat: Material, budget: u32, out: &mut Vec<u8>) -> io::
         }
         packs.record(tag, start)?;
     }
-    packs.finish(mat, 4, out)
+    packs.finish(mat, storage::DISTANCES, out)
 }
 
 #[cfg(test)]

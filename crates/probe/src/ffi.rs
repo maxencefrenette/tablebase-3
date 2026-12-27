@@ -28,10 +28,8 @@ static TABLE: RwLock<Option<Tablebase>> = RwLock::new(None);
 /// trace prints only the command name.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb3_coverage() {
-    if let Some(table) = TABLE.read().unwrap().as_ref()
-        && let Some(archive) = &table.archive
-    {
-        archive.clear_memos();
+    if let Some(table) = TABLE.read().unwrap().as_ref() {
+        table.clear_memos();
     }
     crate::coverage::report();
 }

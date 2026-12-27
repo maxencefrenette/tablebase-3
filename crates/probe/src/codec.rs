@@ -1,4 +1,4 @@
-//! Shared five-man packet format. A packet fixes the three non-kings and
+//! Shared packet format. A packet fixes the non-kings and
 //! the side to move. Each of the 64 rows is a bitboard of king placements.
 //! The generator chooses the row king and learns symbol frequencies for
 //! each material and turn. No training or allocation is needed per probe.
@@ -11,11 +11,11 @@
 //! probe time in that case.
 //!
 //! Each section has a zstd-compressed header (models and 16-bit packet
-//! directory), independently decodable rANS streams, and a BLAKE3 digest.
+//! directory), and independently decodable rANS streams. The archive checksum covers both.
+use crate::Wdl;
 use crate::index::Indexed;
-type Material = crate::material::Material<3>;
-use crate::{Tablebase, Wdl};
-use shakmaty::{Bitboard, Board, Color, Role, attacks};
+use crate::material::Material;
+use shakmaty::Color;
 use std::{io, sync::Mutex};
 
 pub mod dtz;
@@ -100,7 +100,7 @@ pub mod row {
 }
 
 pub(super) fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid five-man packet")
+    io::Error::new(io::ErrorKind::InvalidData, "invalid material packet")
 }
 
 /// Header and packet boundaries for one material class. The on-disk
@@ -115,8 +115,8 @@ impl Directory {
         let len =
             u32::from_le_bytes(src.get(..4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
         let start = 4 + len;
-        let end = src.len().checked_sub(32).ok_or_else(invalid)?;
-        if start > end || blake3::hash(&src[..end]).as_bytes() != &src[end..] {
+        let end = src.len();
+        if start > end {
             return Err(invalid());
         }
         let mut header = zstd::bulk::decompress(&src[4..start], max_header + 2 * count)?;
@@ -406,13 +406,19 @@ impl Cache {
 }
 
 impl Outcomes {
-    pub fn load(mat: Material, data: &[u8]) -> io::Result<Self> {
+    pub(crate) fn load<const N: usize>(
+        mat: Material<N>,
+        data: &[u8],
+        bare: bool,
+    ) -> io::Result<Self>
+    where
+        Material<N>: Indexed<N>,
+    {
         let count = mat.layout().planes.len();
-        let turns = if mat.0.iter().all(|p| p.color == Color::White) {
-            1
-        } else {
-            2
-        };
+        if bare && mat.0.iter().any(|p| p.color != Color::White) {
+            return Err(invalid());
+        }
+        let turns = if bare { 1 } else { 2 };
         let width = 1 + WDL_MODELS * 512;
         let (directory, header) = Directory::load(data, turns * count, turns * width)?;
         if header.len() != turns * width {
@@ -451,13 +457,16 @@ impl Outcomes {
         self.sides.len() == 1
     }
 
-    fn masks_at(
+    pub(crate) fn masks_at<const N: usize>(
         &self,
         data: &[u8],
         cache: &Mutex<Cache>,
-        mat: Material,
+        mat: Material<N>,
         i: usize,
-    ) -> Option<(u8, bool)> {
+    ) -> Option<(u8, bool)>
+    where
+        Material<N>: Indexed<N>,
+    {
         let half = (i / SIDE) & 1;
         let side = self.sides.get(half)?;
         let packet = i / crate::index::PLANE + half * mat.layout().planes.len();
@@ -474,7 +483,7 @@ impl Outcomes {
             } else {
                 (a, b)
             };
-            let masks = cache.decode((mat.id() << 18) | packet, tag, bytes, side, x + 1)?;
+            let masks = cache.decode((mat.key() << 18) | packet, tag, bytes, side, x + 1)?;
             if masks.first[x] >> y & 1 != 0 {
                 1
             } else if masks.second[x] >> y & 1 != 0 {
@@ -486,13 +495,16 @@ impl Outcomes {
         Some((hit, king))
     }
 
-    pub fn lookup(
+    pub fn lookup<const N: usize>(
         &self,
         data: &[u8],
         cache: &Mutex<Cache>,
-        mat: Material,
+        mat: Material<N>,
         i: usize,
-    ) -> Option<(Wdl, u8)> {
+    ) -> Option<(Wdl, u8)>
+    where
+        Material<N>: Indexed<N>,
+    {
         let (hit, king) = self.masks_at(data, cache, mat, i)?;
         let flags = self.sides[(i / SIDE) & 1].flags;
         let loss_first = flags & LOSS_FIRST != 0;
@@ -507,126 +519,6 @@ impl Outcomes {
             flags & CAPTURES != 0 && outcome != Wdl::Win && (!loss_first || outcome == Wdl::Draw);
         Some((outcome, if check { flags } else { 0 }))
     }
-
-    // An ordinary one-square pawn advance cannot create en passant rights
-    // or change the material. Its child has an exact stored loss mask.
-    // Double pushes and promotions always have explicit outcomes.
-    pub fn pawn_win(
-        &self,
-        data: &[u8],
-        cache: &Mutex<Cache>,
-        board: &Board,
-        turn: Color,
-    ) -> Option<bool> {
-        let step = if turn == Color::White { 8 } else { -8 };
-        for from in board.by_color(turn) & board.pawns() {
-            let to = from.offset(step)?;
-            if (board.occupied() | Bitboard::BACKRANKS).contains(to) {
-                continue;
-            }
-            let occ = (board.occupied() ^ from) | to;
-            if board.attacks_to(board.king_of(turn)?, !turn, occ).any() {
-                continue;
-            }
-            let mut child = board.clone();
-            child.discard_piece_at(from);
-            child.set_piece_at(to, Role::Pawn.of(turn));
-            let (mat, index) = crate::index::address::<3>(&child, !turn);
-            if self.masks_at(data, cache, mat, index)?.0 == FULL {
-                return Some(true);
-            }
-        }
-        Some(false)
-    }
-}
-
-// A class may omit wins (and, without distances, draws) that can be
-// achieved immediately by capturing into the four-piece base. The stored
-// answer is then a lower bound. Include every legal capture promotion.
-pub(super) fn captures(tb: &Tablebase, board: &Board, turn: Color, mut value: Wdl) -> Option<Wdl> {
-    use Role::{Bishop, King, Knight, Pawn, Queen, Rook};
-    let occ = board.occupied();
-    for to in board.by_color(!turn) & !board.kings() {
-        for from in board.attacks_to(to, turn, occ) {
-            let mut child = board.clone();
-            let moving = child.remove_piece_at(from)?;
-            child.discard_piece_at(to);
-            let king = if moving.role == King {
-                to
-            } else {
-                board.king_of(turn)?
-            };
-            // The destination stays occupied. Test king safety after
-            // clearing the origin, including pins and discovered attacks.
-            if child.attacks_to(king, !turn, occ ^ from).any() {
-                continue;
-            }
-            let roles = if moving.role == Pawn && Bitboard::BACKRANKS.contains(to) {
-                &[Queen, Rook, Bishop, Knight][..]
-            } else {
-                std::slice::from_ref(&moving.role)
-            };
-            for &role in roles {
-                child.set_piece_at(to, role.of(turn));
-                crate::coverage::dependency(&child);
-                match tb.probe_four(&child, !turn).ok()? {
-                    Wdl::Loss => return Some(Wdl::Win),
-                    Wdl::Draw => value = Wdl::Draw,
-                    Wdl::Win => (),
-                }
-            }
-        }
-    }
-    Some(value)
-}
-
-// A bare king cannot win. It draws by stalemate or by escaping into a
-// draw after one move. Quiet moves stay in the same non-king formation.
-pub(super) fn bare_king(
-    tb: &Tablebase,
-    board: &Board,
-    turn: Color,
-    uniform: Option<Wdl>,
-    quiet: impl Fn(&Board) -> Option<Wdl>,
-) -> Option<Wdl> {
-    let from = board.king_of(turn)?;
-    let occupied = board.occupied() ^ from;
-    let mut attacked = Bitboard::EMPTY;
-    for sq in occupied {
-        attacked |= attacks::attacks(sq, board.piece_at(sq)?, occupied);
-    }
-    let mut moves = attacks::king_attacks(from) & !attacked;
-    if moves.is_empty() && !attacked.contains(from) {
-        return Some(Wdl::Draw);
-    }
-    // If every legal strong-side turn in this formation has the
-    // same result, all quiet escapes can be checked at once.
-    if let Some(value) = uniform {
-        if value == Wdl::Draw && (moves & !occupied).any() {
-            return Some(Wdl::Draw);
-        }
-        moves &= occupied;
-    }
-    let mut child = board.clone();
-    child.discard_piece_at(from);
-    for to in moves {
-        let capture = child.remove_piece_at(to);
-        child.set_piece_at(to, Role::King.of(turn));
-        let result = if capture.is_some() {
-            crate::coverage::dependency(&child);
-            tb.probe_four(&child, !turn).ok()?
-        } else {
-            quiet(&child)?
-        };
-        if result == Wdl::Draw {
-            return Some(Wdl::Draw);
-        }
-        child.discard_piece_at(to);
-        if let Some(p) = capture {
-            child.set_piece_at(to, p);
-        }
-    }
-    Some(Wdl::Loss)
 }
 
 impl Outcomes {
@@ -646,57 +538,44 @@ impl Outcomes {
     // The other turn of this formation stores an exact loss mask.
     // Intersect it with safe, unoccupied king destinations. No recursive
     // probe is needed and no separate move list needs to be constructed.
-    fn king_win(&self, data: &[u8], cache: &Mutex<Cache>, mat: Material, i: usize) -> Option<bool> {
-        use shakmaty::Square;
+    fn king_win<const N: usize>(
+        &self,
+        data: &[u8],
+        cache: &Mutex<Cache>,
+        mat: Material<N>,
+        i: usize,
+    ) -> Option<bool>
+    where
+        Material<N>: Indexed<N>,
+    {
         let half = (i / SIDE) & 1;
         let packet = (i / SIDE) ^ 1;
         let side = self.sides.get(1 - half)?;
         let id = packet / 2 + (1 - half) * mat.layout().planes.len();
         let (tag, bytes) = self.directory.packet(data, id);
         let (tag, _) = unpack(tag);
-        let kings = [
-            Square::new((i >> 6 & 63) as u32),
-            Square::new((i & 63) as u32),
-        ];
-        let (from, other) = (kings[half], kings[1 - half]);
-        let mut moves = attacks::king_attacks(from) & !attacks::king_attacks(other);
         if tag & 3 == MIXED {
             let mut c = cache.lock().unwrap();
-            let masks = c.decode((mat.id() << 18) | id, tag, bytes, side, 64)?;
+            let masks = c.decode((mat.key() << 18) | id, tag, bytes, side, 64)?;
             let losses = &masks.first;
-            if (side.flags & TRANSPOSE != 0) == (half == 0) {
-                moves &= Bitboard(losses[other.to_usize()]);
-            } else {
-                for sq in moves {
-                    if losses[sq.to_usize()] >> other.to_usize() & 1 == 0 {
-                        moves ^= sq;
-                    }
-                }
-            }
-        } else if tag & 3 != FULL {
+            return crate::rules::king_win(mat, i, Some((losses, side.flags & TRANSPOSE != 0)));
+        }
+        if tag & 3 != FULL {
             return Some(false);
         }
-        if moves.is_empty() {
-            return Some(false);
-        }
-        let extra = mat.layout().planes[packet / 2].extra;
-        let occ = extra.into_iter().collect::<Bitboard>() | other;
-        moves &= !occ;
-        for (sq, piece) in extra.into_iter().zip(mat.0) {
-            if (piece.color == Color::Black) == (half == 0) {
-                moves &= !attacks::attacks(sq, piece, occ);
-            }
-        }
-        Some(moves.any())
+        crate::rules::king_win(mat, i, None)
     }
 
-    pub fn losses(
+    pub fn losses<const N: usize>(
         &self,
         data: &[u8],
         cache: &Mutex<Cache>,
-        mat: Material,
+        mat: Material<N>,
         packet: usize,
-    ) -> Option<Plane> {
+    ) -> Option<Plane>
+    where
+        Material<N>: Indexed<N>,
+    {
         let half = packet & 1;
         let side = &self.sides[half];
         let id = packet / 2 + half * mat.layout().planes.len();
@@ -708,7 +587,7 @@ impl Outcomes {
                 cache
                     .lock()
                     .unwrap()
-                    .decode((mat.id() << 18) | id, tag, bytes, side, 64)?
+                    .decode((mat.key() << 18) | id, tag, bytes, side, 64)?
                     .first
             }
             _ => return None,
@@ -775,24 +654,17 @@ mod tests {
     }
 
     #[test]
-    fn packet_boundaries_and_integrity_are_checked_before_probing() {
+    fn packet_boundaries_are_checked_before_probing() {
         // A zero-length uniform entry followed by a two-byte mixed one.
         let header = zstd::bulk::compress(&[99, FULL, 0, 32 | MIXED, 0], 1).unwrap();
         let mut data = (header.len() as u32).to_le_bytes().to_vec();
         data.extend(header);
         data.extend([42, 17]);
-        let digest = blake3::hash(&data);
-        data.extend_from_slice(digest.as_bytes());
         let (dir, spec) = Directory::load(&data, 2, 1).unwrap();
         assert_eq!(spec, [99]);
         assert_eq!(dir.packet(&data, 0), (FULL, &[][..]));
         assert_eq!(dir.packet(&data, 1), (MIXED, &[42, 17][..]));
-        let payload = data.len() - 34;
-        data[payload] ^= 1;
-        assert!(Directory::load(&data, 2, 1).is_err());
-        data.truncate(payload + 1);
-        let digest = blake3::hash(&data);
-        data.extend_from_slice(digest.as_bytes());
+        data.pop();
         assert!(Directory::load(&data, 2, 1).is_err());
     }
 }

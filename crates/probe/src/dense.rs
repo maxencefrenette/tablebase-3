@@ -1,45 +1,6 @@
-//! Adapter for dense, two-bit tables. The file order and interleaved
-//! side-to-move bit predate the common solver's plane layout.
-use super::*;
-use crate::{
-    index::{Indexed, PLANE},
-    material::Material,
-};
-use std::sync::LazyLock;
-
-pub static CLASSES: LazyLock<Vec<Material<2>>> = LazyLock::new(|| {
-    let mut classes = Material::<2>::classes();
-    classes.sort_by_key(|m| {
-        let [a, b] = m.0;
-        (
-            std::cmp::Reverse(a.role),
-            std::cmp::Reverse(b.role),
-            b.color == Black,
-        )
-    });
-    classes
-});
-
-/// Translate a solver slot to the dense file order.
-pub fn slot(i: usize) -> usize {
-    i / PLANE * PLANE + (i % 4096) * 2 + (i / 4096) % 2
-}
-
-pub fn address(board: &Board, turn: Color) -> (usize, usize) {
-    let (mat, i) = index::address::<2>(board, turn);
-    static FILE_ORDER: LazyLock<[usize; Material::<2>::IDS]> = LazyLock::new(|| {
-        let mut positions = [usize::MAX; Material::<2>::IDS];
-        for (i, m) in CLASSES.iter().enumerate() {
-            positions[m.id()] = i;
-        }
-        positions
-    });
-    (FILE_ORDER[mat.id()], slot(i))
-}
-
-#[derive(Default)]
-pub(super) struct Dense(pub(super) Vec<Vec<u8>>);
-
+//! Two-bit outcomes in solver order, with one distance per losing position.
+use crate::Wdl;
+use std::io;
 /// Read a two-bit outcome, also used for transient promotion tables.
 pub fn read(bits: &[u8], i: usize) -> Wdl {
     match (bits[i / 4] >> (2 * (i % 4))) & 3 {
@@ -49,57 +10,62 @@ pub fn read(bits: &[u8], i: usize) -> Wdl {
     }
 }
 
-impl Dense {
-    pub(super) fn write(&self, dest: &mut Vec<u8>) {
-        for table in &self.0 {
-            dest.extend_from_slice(table);
-        }
+pub(crate) struct Losses {
+    // Number of losses before each 32-position word in the packed WDL.
+    // Rebuilt when loading, never stored on disk.
+    before: Vec<u32>,
+    pub(crate) plies: Vec<u8>,
+}
+
+const LOSS_BITS: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+
+impl Losses {
+    fn new(wdl: &[u8], plies: Vec<u8>) -> Self {
+        let mut count = 0;
+        let before = wdl
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|block| {
+                let offset = count;
+                count += (u64::from_le_bytes(*block) & LOSS_BITS).count_ones();
+                offset
+            })
+            .collect();
+        assert_eq!(plies.len(), count as usize);
+        Self { before, plies }
     }
 
-    pub(super) fn load(mut bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() != CLASSES.iter().map(|m| m.layout().len() / 4).sum::<usize>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid four-man table size",
-            ));
-        }
-        Ok(Self(
-            CLASSES
-                .iter()
-                .map(|l| {
-                    let (table, rest) = bytes.split_at(l.layout().len() / 4);
-                    bytes = rest;
-                    table.to_vec()
-                })
-                .collect(),
-        ))
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub(crate) fn get(&self, wdl: &[u8], i: usize) -> u8 {
+        let block = i / 32;
+        let word = u64::from_le_bytes(wdl[block * 8..block * 8 + 8].try_into().unwrap());
+        let lower = (1u64 << (2 * (i % 32))) - 1;
+        let rank = self.before[block] + (word & lower & LOSS_BITS).count_ones();
+        self.plies[rank as usize]
     }
 }
 
-impl Tablebase {
-    pub fn with_four(mut self, tables: Vec<Vec<u8>>) -> Self {
-        assert_eq!(tables.len(), CLASSES.len());
-        assert!(
-            tables
-                .iter()
-                .zip(CLASSES.iter())
-                .all(|(t, l)| t.len() == l.layout().len() / 4)
-        );
-        self.archive = None;
-        self.four = Dense(tables);
-        self.distances = None;
-        self
-    }
+pub(crate) struct Dense {
+    pub bits: Vec<u8>,
+    pub losses: Losses,
+}
 
-    pub(super) fn probe_four(&self, board: &Board, turn: Color) -> Result<Wdl, &'static str> {
-        if self.four.0.is_empty() {
-            return Err("four-man tablebase not loaded");
+impl Dense {
+    pub fn load(payload: &[u8], slots: usize) -> io::Result<Self> {
+        use std::io::Read;
+        let mut decoder = zstd::stream::read::Decoder::new(payload)?;
+        decoder.window_log_max(25)?;
+        let mut bits = vec![0; slots / 4];
+        decoder.read_exact(&mut bits)?;
+        let count = bits.iter().map(|b| (b & 0xaa).count_ones() as usize).sum();
+        let mut plies = vec![0; count];
+        decoder.read_exact(&mut plies)?;
+        if decoder.read(&mut [0])? != 0 {
+            return Err(crate::storage::invalid());
         }
-        let (id, i) = address(board, turn);
-        Ok(read(&self.four.0[id], i))
+        Ok(Self {
+            losses: Losses::new(&bits, plies),
+            bits,
+        })
     }
 }

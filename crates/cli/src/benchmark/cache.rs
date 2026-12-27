@@ -11,13 +11,11 @@ use std::{
 use tablebase_probe::{Tablebase, material_name};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub pairs: usize,
     pub skip: usize,
     pub seed: u64,
-    // Old timed records stored null. Reject legacy node budgets during decoding.
-    #[serde(default, rename = "nodes", skip_serializing)]
-    legacy_nodes: (),
     pub filter: Option<String>,
     pub captures_only: bool,
 }
@@ -28,7 +26,6 @@ impl Default for Settings {
             pairs: 2500,
             skip: 0,
             seed: 42,
-            legacy_nodes: (),
             filter: None,
             captures_only: false,
         }
@@ -79,7 +76,7 @@ pub fn payloads(tb: &Tablebase) -> BTreeMap<String, String> {
 }
 
 // Version the match rules, clock, UCI settings and trace protocol together.
-const VERSION: &str = "tb3-v2/1000+10ms/hash4/threads1/max7";
+const VERSION: &str = "tb3-v3/1000+10ms/hash4/threads1/max7";
 impl Cache {
     pub fn load(name: &str) -> Result<Self> {
         let bytes = fs::read(path(name)?).map_err(|e| format!("cannot load {name}: {e}"))?;
@@ -287,7 +284,6 @@ mod tests {
     fn only_timed_settings_are_compatible() {
         let mut json = serde_json::to_value(Settings::default()).unwrap();
         assert!(json.get("nodes").is_none());
-        json["nodes"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<Settings>(json.clone()).is_ok());
         json["nodes"] = 1000.into();
         assert!(serde_json::from_value::<Settings>(json).is_err());

@@ -17,6 +17,8 @@ pub(crate) fn code(p: Piece) -> usize {
 
 impl<const N: usize> Material<N> {
     pub const IDS: usize = 10usize.pow(N as u32);
+    const START: usize = (Self::IDS - 1) / 9;
+    pub(crate) const END: usize = Self::START + Self::IDS;
 
     /// Non-kings in the same order as the squares in each index plane.
     pub fn pieces(self) -> [Piece; N] {
@@ -65,6 +67,12 @@ impl<const N: usize> Material<N> {
     pub fn id(self) -> usize {
         self.0.into_iter().fold(0, |n, p| n * 10 + code(p))
     }
+    /// Disjoint across arities, including leading white pawns (digit zero).
+    #[inline]
+    pub fn key(self) -> usize {
+        Self::START + self.id()
+    }
+
     pub fn pawns(self) -> usize {
         self.0.iter().take_while(|p| p.role == Pawn).count()
     }
@@ -151,6 +159,14 @@ mod tests {
             assert_eq!(Material::new(swapped), m);
         }
     }
+    #[test]
+    fn leading_pawns_do_not_alias_smaller_tables() {
+        let pair = Material::new([Rook.of(White), Queen.of(Black)]);
+        let triple = Material::new([Pawn.of(White), Rook.of(White), Queen.of(Black)]);
+        assert_eq!(pair.id(), triple.id());
+        assert_ne!(pair.key(), triple.key());
+    }
+
     #[test]
     fn canonical_classes_and_promotion_order() {
         check::<1>(5);

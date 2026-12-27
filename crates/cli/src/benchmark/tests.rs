@@ -1,0 +1,155 @@
+use super::*;
+use crate::positions::sample;
+use fastrand::Rng;
+use shakmaty::{CastlingMode, EnPassantMode, fen::Fen};
+#[test]
+#[ignore = "requires mise run benchmark-setup"]
+fn trace_includes_misses_and_resets_between_games() -> Result<()> {
+    let path = crate::workspace_root().join("data/4man.wdl");
+    let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Trace)?;
+    let fen = "7k/8/8/8/8/8/p2K4/R5r1 w - - 0 1";
+    let pos = fen
+        .parse::<Fen>()?
+        .into_position::<Chess>(CastlingMode::Standard)?;
+    engine.choose(&pos, &format!("position fen {fen}"), "go nodes 1000")?;
+    engine.send("tb3coverage")?;
+    let keys = engine.until("tb3coverage")?;
+    assert!(keys.split_whitespace().any(|s| s == "w:KRPvKR"));
+    assert!(keys.split_whitespace().any(|s| s == "d:KRPvKR"));
+    assert!(keys.split_whitespace().any(|s| s == "w:KRvKR"));
+    engine.send("tb3coverage")?;
+    assert_eq!(engine.until("tb3coverage")?, "");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires mise run stockfish and data/5man.wdl"]
+fn trace_repeats_dependencies_after_cached_answers() -> Result<()> {
+    let path = crate::workspace_root().join("data/5man.wdl");
+    let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Trace)?;
+    engine.send("position fen 7k/8/r7/8/8/4K3/1P6/R7 w - - 0 1")?;
+    for _ in 0..2 {
+        for _ in 0..2 {
+            engine.send("d")?;
+            assert_eq!(engine.until("Tablebases DTZ:")?.trim(), "1 (1)");
+        }
+        // Rxa6 wins immediately and probes the four-piece child.
+        assert!(engine.coverage()?.iter().any(|k| k == "i:KRPvK"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires mise run benchmark-setup"]
+fn coverage_cannot_rank_a_forced_capture_above_the_table_limit() -> Result<()> {
+    // Kxa2 is forced. Every child of this five-piece root is covered by
+    // four pieces, but Stockfish normally searches the root unaided.
+    let path = crate::workspace_root().join("data/4man.wdl");
+    let fen = "8/5pp1/8/8/8/8/r1k5/K7 w - - 0 1";
+    let pos = fen
+        .parse::<Fen>()?
+        .into_position::<Chess>(CastlingMode::Standard)?;
+    let search = |mode| -> Result<_> {
+        let mut engine = Engine::start(&default_binary(), Some(&path), mode)?;
+        let mv = engine.choose(&pos, &format!("position fen {fen}"), "go nodes 8192")?;
+        if mode == Mode::Trace {
+            assert!(engine.coverage()?.iter().any(|k| k == "w:KRPPvK"));
+        }
+        Ok((mv, engine.last_nodes, engine.last_hits))
+    };
+    let native = search(Mode::Native)?;
+    assert_eq!(native, search(Mode::Trace)?);
+    assert_eq!(native, search(Mode::Plain)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires mise run benchmark-setup"]
+fn trace_preserves_search_results() -> Result<()> {
+    let path = crate::workspace_root().join("data/4man.wdl");
+    let starts = select(
+        read_book(&crate::workspace_root().join(BOOK), None, false)?,
+        42,
+        0,
+        8,
+    )?;
+    let search = |mode| -> Result<_> {
+        let mut engine = Engine::start(&default_binary(), Some(&path), mode)?;
+        let mut results = Vec::new();
+        for pos in &starts {
+            engine.new_game()?;
+            let fen = Fen::from_position(pos, EnPassantMode::Legal);
+            let mv = engine.choose(pos, &format!("position fen {fen}"), "go depth 8")?;
+            results.push((mv, engine.last_nodes, engine.last_hits));
+        }
+        Ok(results)
+    };
+    let native = search(Mode::Native)?;
+    assert_eq!(native, search(Mode::Plain)?);
+    assert_eq!(native, search(Mode::Trace)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires mise run stockfish and data/4man.wdl"]
+fn probes_agree_with_rust() -> Result<()> {
+    use tablebase_probe::{Tablebase, Wdl};
+    let dir = crate::workspace_root().join("data");
+    let path = if dir.join("5man.wdl").is_file() {
+        dir.join("5man.wdl")
+    } else {
+        dir.join("4man.wdl")
+    };
+    let tb = Tablebase::load(&path)?;
+    let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Native)?;
+    let mut check = |pos: Chess| -> Result<()> {
+        let fen = Fen::from_position(&pos, EnPassantMode::Legal);
+        engine.send(&format!("position fen {fen}"))?;
+        engine.send("d")?;
+        let reply = engine.until("Tablebases WDL:")?;
+        let expected = match tb.probe_wdl(&pos)? {
+            Wdl::Loss => -2,
+            Wdl::Draw => 0,
+            Wdl::Win => 2,
+        };
+        assert_eq!(reply.trim(), format!("{expected} (1)"), "{fen}");
+        assert_eq!(
+            engine.until("Tablebases DTZ:")?.trim(),
+            tb.probe_dtz(&pos)
+                .map_or_else(|| "0 (0)".into(), |d| format!("{d} (1)")),
+            "{fen}"
+        );
+        Ok(())
+    };
+    let mut rng = Rng::with_seed(42);
+    for mut pieces in tb.material_classes() {
+        for _ in 0..32 {
+            check(sample(&mut rng, &pieces))?;
+            for piece in &mut pieces {
+                piece.color = !piece.color;
+            }
+        }
+    }
+    for ep in ["d3", "-"] {
+        let fen = format!("8/8/8/8/2pP4/8/8/K5k1 b - {ep} 0 1");
+        check(fen.parse::<Fen>()?.into_position(CastlingMode::Standard)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires mise run stockfish and data/4man.wdl"]
+fn probes_inside_search() -> Result<()> {
+    let path = crate::workspace_root().join("data/4man.wdl");
+    let fen = "7k/8/8/8/8/8/p2K4/R5r1 w - - 0 1";
+    let pos = fen
+        .parse::<Fen>()?
+        .into_position::<Chess>(CastlingMode::Standard)?;
+    for option in [None, Some(path.as_path())] {
+        let mut engine = Engine::start(&default_binary(), option, Mode::Native)?;
+        engine.new_game()?;
+        engine.choose(&pos, &format!("position fen {fen}"), "go nodes 1000")?;
+        assert_eq!(engine.interior_hits > 0, option.is_some());
+    }
+    Ok(())
+}

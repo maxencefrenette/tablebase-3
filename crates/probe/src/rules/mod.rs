@@ -1,7 +1,15 @@
 //! Rules that can answer a probe or supplement a stored result.
 use super::*;
+mod bare_king;
+mod captures;
+mod king_moves;
 pub(crate) mod kpk;
+mod pawn_push;
 pub(crate) use kpk::probe_kpk;
+pub(crate) use {
+    bare_king::bare_king, captures::captures, king_moves::king_win, pawn_push::pawn_win,
+};
+pub use {king_moves::by_king, pawn_push::single_push};
 
 /// The stored position covers all non-EP moves. If EP is forced, ignore
 /// the terminal value of the position with the right removed.

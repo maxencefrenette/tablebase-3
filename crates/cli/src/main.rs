@@ -1,4 +1,4 @@
-mod elo;
+mod benchmark;
 mod positions;
 mod speed;
 
@@ -125,7 +125,7 @@ Run tablebase-3 benchmark --help for match options.";
     match args.as_slice() {
         [cmd, rest @ ..] if cmd == "generate" => generate(rest, &dir),
         [cmd, rest @ ..] if cmd == "probe" => probe(rest, &file),
-        [cmd, rest @ ..] if cmd == "benchmark" => elo::run(rest, &file),
+        [cmd, rest @ ..] if cmd == "benchmark" => benchmark::run(rest, &file),
         [cmd, rest @ ..] if cmd == "benchmark-speed" => speed::run(rest, &file),
         [cmd] if cmd == "-h" || cmd == "--help" => {
             println!("{HELP}");

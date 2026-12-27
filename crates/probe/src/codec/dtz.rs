@@ -197,7 +197,15 @@ fn transpose_plane(rows: &mut Plane) {
 // The WDL coder gives unreachable slots whichever value compresses best.
 // Remove them before decoding the loss stream. In a split five-man class
 // only White can give double check, and Black has just one non-king.
-pub(crate) fn legal_losses(mat: Material, packet: usize, raw: &Plane, transpose: bool) -> Plane {
+pub(crate) fn legal_losses<const N: usize>(
+    mat: Material<N>,
+    packet: usize,
+    raw: &Plane,
+    transpose: bool,
+) -> Plane
+where
+    Material<N>: Indexed<N>,
+{
     let plane = mat.layout().planes[packet / 2];
     let extra = plane.extra;
     let pieces = extra.into_iter().collect::<Bitboard>();
@@ -359,14 +367,17 @@ impl Default for Cache {
 }
 
 impl Cache {
-    pub fn lookup(
+    pub fn lookup<const N: usize>(
         &mut self,
         dist: &Distances,
         data: &[u8],
-        mat: Material,
+        mat: Material<N>,
         i: usize,
         losses: impl FnOnce() -> Option<Plane>,
-    ) -> Option<u8> {
+    ) -> Option<u8>
+    where
+        Material<N>: Indexed<N>,
+    {
         let packet = i / SIDE;
         let (tag, data) = dist.directory.packet(data, packet);
         if data.is_empty() {
@@ -376,7 +387,7 @@ impl Cache {
             return None;
         }
         self.clock += 1;
-        let key = (mat.id() << 18) | packet;
+        let key = (mat.key() << 18) | packet;
         let idx = (key as u32).wrapping_mul(0x9e3779b1) >> (32 - SETS.ilog2());
         let set = &mut self.slots[idx as usize * WAYS..][..WAYS];
         let entry = set

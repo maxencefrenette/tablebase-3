@@ -101,13 +101,8 @@ impl Graph<'_> {
             if !mv.is_zeroing() {
                 continue;
             }
-            let shortcut = mv.is_capture()
-                || (self.pushes
-                    && mv.role() == Pawn
-                    && mv.promotion().is_none()
-                    && mv
-                        .from()
-                        .is_some_and(|sq| sq.to_u32().abs_diff(mv.to().to_u32()) == 8));
+            let shortcut =
+                mv.is_capture() || (self.pushes && tablebase_probe::rules::single_push(mv));
             if win && !shortcut {
                 continue;
             }
@@ -392,5 +387,36 @@ mod tests {
         graph.visit(0, 5, 1);
         assert_eq!(graph.resets[0], 0);
         assert_eq!(graph.values[0], 6);
+    }
+
+    #[test]
+    #[ignore = "encodes classes twice to compare storage strategies, run in release mode"]
+    fn dense_and_packets_agree() {
+        use crate::generate::{
+            encode,
+            policy::{Encoding, Policy},
+            sliders,
+        };
+        let base = sliders::sliders(true);
+        for mat in [
+            Material::new([Queen.of(White), Rook.of(Black)]),
+            Material::new([Bishop.of(White); 2]),
+        ] {
+            let policy = Policy::for_material(mat);
+            let (data, resets) = solve(mat, &base, &[], policy.pawn_rule);
+            let build = |encoding| {
+                let mut records = base.records().to_vec();
+                records.extend(encode::class(encoding, mat, &data, &resets).unwrap());
+                Tablebase::from_records(records).unwrap()
+            };
+            let dense = build(Encoding::Dense);
+            let packets = build(Encoding::Packets(policy));
+            for plane in mat.layout().planes.iter().step_by(41) {
+                positions(mat, *plane, |_, _, pos| {
+                    assert_eq!(packets.probe_wdl(&pos), dense.probe_wdl(&pos), "{pos:?}");
+                    assert_eq!(packets.probe_dtz(&pos), dense.probe_dtz(&pos), "{pos:?}");
+                });
+            }
+        }
     }
 }
