@@ -137,7 +137,7 @@ fn chart(data: &[Coverage], relative: bool) -> String {
         writeln!(
             svg,
             r##"<g text-anchor="middle" font-size="14">
-<rect x="{}" y="{y:.2}" width="48" height="{height:.2}" rx="3" fill="#087c75"/>
+<rect x="{}" y="{y:.2}" width="48" height="{height:.2}" rx="3" fill="#1f77b4"/>
 <text x="{x}" y="319">{}-man</text></g>"##,
             x - 24,
             i + 3
