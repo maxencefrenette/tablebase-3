@@ -21,6 +21,7 @@ use std::{io, sync::Mutex};
 pub mod dtz;
 #[cfg(feature = "encode")]
 pub(super) mod encode;
+pub(crate) mod rows;
 pub mod slices;
 
 use crate::format::packet::*;

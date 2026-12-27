@@ -56,10 +56,24 @@ enum Geometry {
     Pair(Material<2>),
     Triple(Material<3>),
 }
+enum Masks {
+    Packed(packets::Outcomes),
+    Rows(packets::rows::Rows),
+}
+
+impl Masks {
+    fn has_losses(&self) -> bool {
+        match self {
+            Self::Packed(p) => p.has_losses(),
+            Self::Rows(_) => true,
+        }
+    }
+}
+
 pub(crate) struct Packets {
     geometry: Geometry,
     wdl: Range<usize>,
-    outcomes: packets::Outcomes,
+    outcomes: Masks,
     pub losses: Option<(Range<usize>, packets::dtz::Distances)>,
 }
 
@@ -447,10 +461,17 @@ where
             data,
             mat.layout().len(),
         )?)),
-        Outcomes | BareKing => Ok(Representation::Packets(Box::new(Packets {
+        Outcomes | BareKing | Rows => Ok(Representation::Packets(Box::new(Packets {
             geometry,
             wdl: range,
-            outcomes: packets::Outcomes::load(mat, data, kind == BareKing)?,
+            outcomes: if kind == Rows {
+                Masks::Rows(packets::rows::Rows::load(
+                    data,
+                    mat.layout().len() / packet::SIDE,
+                )?)
+            } else {
+                Masks::Packed(packets::Outcomes::load(mat, data, kind == BareKing)?)
+            },
             losses: None,
         }))),
         _ => Err(invalid()),
@@ -470,7 +491,15 @@ impl Packets {
         Material<N>: Indexed<N>,
     {
         let data = tb.bytes(&self.wdl);
-        let outcomes = &self.outcomes;
+        let outcomes = match &self.outcomes {
+            Masks::Packed(p) => p,
+            Masks::Rows(rows) => {
+                return match rows.lookup(data, i) {
+                    Wdl::Draw => rules::captures(tb, board, turn, Wdl::Draw),
+                    value => Some(value),
+                };
+            }
+        };
         if outcomes.bare() && board.by_color(turn).count() == 1 {
             return rules::bare_king(tb, board, turn, outcomes.quiet_result(data, i), |child| {
                 let (_, j) = index::address::<N>(child, !turn);
@@ -501,8 +530,17 @@ impl Packets {
             .lock()
             .unwrap()
             .lookup(dist, tb.bytes(range), mat, i, || {
-                self.outcomes
-                    .losses(tb.bytes(&self.wdl), &tb.masks, mat, i / packet::SIDE)
+                let data = tb.bytes(&self.wdl);
+                let packet = i / packet::SIDE;
+                match &self.outcomes {
+                    Masks::Packed(p) => p.losses(data, &tb.masks, mat, packet),
+                    Masks::Rows(rows) => Some(packets::dtz::legal_losses(
+                        mat,
+                        packet,
+                        &rows.losses(data, packet),
+                        true,
+                    )),
+                }
             })
     }
 }

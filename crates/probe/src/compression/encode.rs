@@ -25,6 +25,8 @@ const DTZ: &[&str] = &[
 pub enum Encoding {
     Dense,
     Packets(Policy),
+    /// Direct row dictionary with the usual packed distances.
+    Rows,
 }
 impl Encoding {
     pub fn encode<const N: usize>(
@@ -39,6 +41,7 @@ impl Encoding {
         match self {
             Self::Dense => super::dense::encode(mat.key(), data),
             Self::Packets(policy) => super::packets::encode::encode(policy, mat, data, resets),
+            Self::Rows => super::packets::encode::rows(mat, data, resets),
         }
     }
 
@@ -46,6 +49,11 @@ impl Encoding {
         // Small classes fit in memory. Override individual materials here.
         if N <= 2 {
             Self::Dense
+        } else if matches!(
+            mat.name().as_str(),
+            "KRPvKR" | "KQPvKQ" | "KQRvKR" | "KRRvKR"
+        ) {
+            Self::Rows
         } else {
             Self::Packets(Policy::for_material(mat))
         }
@@ -117,6 +125,17 @@ mod tests {
                 .filter(|&&m| Policy::for_material(m).dtz_tile_budget.is_some())
                 .count(),
             DTZ.len()
+        );
+        let direct: Vec<_> = classes
+            .iter()
+            .filter(|&&m| matches!(Encoding::select(m), Encoding::Rows))
+            .map(|m| m.name())
+            .collect();
+        assert_eq!(direct.len(), 4);
+        assert!(
+            direct
+                .iter()
+                .all(|m| matches!(m.as_str(), "KRPvKR" | "KQPvKQ" | "KQRvKR" | "KRRvKR"))
         );
         assert_eq!(policy("KQQQvK").sides, 1);
         assert!(policy("KPPvKB").pawn_rule);

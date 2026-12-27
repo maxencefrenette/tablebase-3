@@ -209,11 +209,15 @@ impl Tokens {
     // Merge consecutive rows while their required bits are compatible.
     // Remaining holes inherit the chosen reference at no additional cost.
     fn plane(&mut self, yes: &Plane, no: &Plane, prices: Option<&Prices>) -> u8 {
+        self.plane_rows(yes, no, prices).0
+    }
+
+    fn plane_rows(&mut self, yes: &Plane, no: &Plane, prices: Option<&Prices>) -> (u8, Plane) {
         if yes.iter().all(|&x| x == 0) {
-            return 0;
+            return (0, [0; 64]);
         }
         if no.iter().all(|&x| x == 0) {
-            return FULL;
+            return (FULL, [!0; 64]);
         }
         let mut rows = [0u64; 64];
         let mut context = row::START;
@@ -281,7 +285,7 @@ impl Tokens {
             }
             i = end;
         }
-        MIXED
+        (MIXED, rows)
     }
 }
 
@@ -312,7 +316,7 @@ fn packet<const N: usize>(
     flags: u8,
     tokens: &mut Tokens,
     prices: Option<&Prices>,
-) -> u8
+) -> (u8, [Plane; 2])
 where
     Material<N>: Indexed<N>,
 {
@@ -358,8 +362,8 @@ where
         }
     }
     let wins = std::array::from_fn(|i| win[i] & !free[i]);
-    let mut plane = |a: &Plane, b: &Plane| tokens.plane(a, b, prices);
-    let (first, second) = if flags & LOSS_FIRST != 0 {
+    let mut plane = |a: &Plane, b: &Plane| tokens.plane_rows(a, b, prices);
+    let ((first, a), (second, b)) = if flags & LOSS_FIRST != 0 {
         // A DTZ packet needs all real losses, even before checking resets.
         (
             plane(&loss, &std::array::from_fn(|i| win[i] | draw[i])),
@@ -371,12 +375,11 @@ where
             plane(&loss, &std::array::from_fn(|i| draw[i] & !free[i])),
         )
     };
-    let tag = first | second << 2;
+    let mut tag = first | second << 2;
     if used && second != FULL {
-        tag ^ 15
-    } else {
-        tag
+        tag ^= 15;
     }
+    (tag, [a, b])
 }
 
 fn choose<const N: usize>(
@@ -440,6 +443,39 @@ where
     (winner.0, Prices::learn(winner.1))
 }
 
+// Use the same run merging and hole filling as entropy-coded packets,
+// retaining their masks directly instead of coding a stream of deltas.
+pub(in crate::compression) fn rows<const N: usize>(
+    mat: Material<N>,
+    data: &[u8],
+    resets: &[u64],
+) -> io::Result<Vec<u8>>
+where
+    Material<N>: Indexed<N>,
+{
+    let policy = Policy::for_material(mat);
+    let budget = policy.dtz_tile_budget.ok_or_else(invalid)?;
+    let prices = [0, 1].map(|side| choose(data, resets, mat, side, policy).1);
+    let mut tokens = Tokens::default();
+    let payload = super::rows::encode((0..data.len() / SIDE).map(|i| {
+        tokens.0.clear();
+        let flags = TRANSPOSE | CAPTURES | LOSS_FIRST;
+        packet(
+            data,
+            resets,
+            mat,
+            i,
+            flags,
+            &mut tokens,
+            Some(&prices[i & 1]),
+        )
+        .1
+    }))?;
+    let mut out = format::record(mat.key(), Kind::Rows, &payload);
+    distances(data, mat, budget, &mut out)?;
+    Ok(out)
+}
+
 pub(in crate::compression) fn encode<const N: usize>(
     policy: Policy,
     mat: Material<N>,
@@ -477,7 +513,7 @@ where
         let mut packets = Vec::new();
         for i in (side..data.len() / SIDE).step_by(2) {
             let before = tokens.0.len();
-            let tag = packet(data, resets, mat, i, flags, &mut tokens, Some(&prices));
+            let (tag, _) = packet(data, resets, mat, i, flags, &mut tokens, Some(&prices));
             freq.add(&tokens.0[before..]);
             packets.push((tag, before..tokens.0.len()));
         }
