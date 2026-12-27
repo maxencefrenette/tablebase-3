@@ -44,7 +44,7 @@ Run mise run benchmark-setup once to get started.
   --pairs N       Sample without replacement (default 2500).
   --seed N        Shuffle seed (default 42).
   --skip N        Skip shuffled positions after filtering (default 0).
-  --save NAME     Save games, coverage and timed table snapshot under target/elo/cache.
+  --save NAME     Save games, coverage and timed table snapshot under data/elo/cache.
   --against NAME  Compare against a saved incumbent. Inherit its settings.
   --changed LIST  Replay probes of e.g. KRPPvKRP,dtz:KQvKR (includes misses).
                   Other changed payloads are added automatically.

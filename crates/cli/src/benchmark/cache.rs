@@ -44,7 +44,7 @@ pub struct Cache {
 }
 
 pub fn directory() -> PathBuf {
-    crate::workspace_root().join("target/elo/cache")
+    crate::workspace_root().join("data/elo/cache")
 }
 
 pub fn path(name: &str) -> Result<PathBuf> {

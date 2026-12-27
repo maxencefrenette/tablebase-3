@@ -14,7 +14,7 @@ depends = ["stockfish"]
 run = """
 git submodule update --init -- books
 cargo build --release -p tablebase-3
-if [ ! -f data/5man.wdl ] && [ ! -f data/4man.wdl ] && [ ! -f data/3man.wdl ]; then
+if [ ! -f data/tablebase/5man.wdl ] && [ ! -f data/tablebase/4man.wdl ] && [ ! -f data/tablebase/3man.wdl ]; then
     target/release/tablebase-3 generate
 fi
 target/release/tablebase-3 benchmark --count
@@ -33,9 +33,9 @@ cargo test --workspace --release
 description = "Build Stockfish and run all tests, generating missing archives if needed (can take hours)"
 depends = ["check", "benchmark-setup"]
 run = """
-if [ ! -f data/5man.wdl ]; then
+if [ ! -f data/tablebase/5man.wdl ]; then
     target/release/tablebase-3 generate --five
-elif [ ! -f data/4man.wdl ]; then
+elif [ ! -f data/tablebase/4man.wdl ]; then
     target/release/tablebase-3 generate
 fi
 cargo test --release --workspace -- --ignored --test-threads=1

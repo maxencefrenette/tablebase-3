@@ -69,7 +69,7 @@ const TARGET_HELP: &str =
        tablebase-3 verify --table NAME [--tables FILE]
 Rebuild one stored class and missing dependencies, or compare every canonical
 legal position. Full tables with DTZ use Bellman checks. WDL-only and partial
-tables are regenerated, including unknowns. Defaults to the active archive in data/.
+tables are regenerated, including unknowns. Defaults to the active archive in data/tablebase/.
 A new --tables FILE starts with the slider tables. Use a release build.";
 
 fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
@@ -131,7 +131,7 @@ fn generate(args: &[String], dir: &Path) -> Result<()> {
     const HELP: &str = "usage: tablebase-3 generate [--five | --six] [--jobs N]
 Generate through four pieces. --five rebuilds complete five-piece coverage
 with selected distances. --six adds partial six-piece WDL and DTZ records
-to data/5man.wdl, generating the five-piece base first if absent. Each job
+to data/tablebase/5man.wdl, generating the five-piece base first if absent. Each job
 can use around 2 GiB.
 The default is up to four jobs. Use a release build.";
     let jobs = match args {
@@ -194,14 +194,14 @@ fn active_archive(dir: &Path, minimum: usize) -> std::path::PathBuf {
 fn main() -> Result<()> {
     const HELP: &str = "Usage: tablebase-3 <command> [options]
 
-  generate           Generate native tables in data/ (see --five and --six)
+  generate           Generate native tables in data/tablebase/ (see --five and --six)
   verify             Verify a stored class (--table NAME)
   probe              Look up WDL or DTZ for a FEN
   benchmark          Measure Elo in paired Stockfish games
   benchmark-speed    Measure random WDL or DTZ probe throughput
 
 Run tablebase-3 benchmark --help for match options.";
-    let dir = workspace_root().join("data");
+    let dir = workspace_root().join("data/tablebase");
     let file = active_archive(&dir, 3);
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {

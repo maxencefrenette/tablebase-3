@@ -5,7 +5,7 @@ use shakmaty::{CastlingMode, EnPassantMode, Position, fen::Fen};
 #[test]
 #[ignore = "requires mise run benchmark-setup"]
 fn trace_includes_misses_and_resets_between_games() -> Result<()> {
-    let path = crate::workspace_root().join("data/4man.wdl");
+    let path = crate::workspace_root().join("data/tablebase/4man.wdl");
     let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Trace)?;
     let fen = "7k/8/8/8/8/8/p2K4/R5r1 w - - 0 1";
     let pos = fen
@@ -23,9 +23,9 @@ fn trace_includes_misses_and_resets_between_games() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires mise run stockfish and data/5man.wdl"]
+#[ignore = "requires mise run stockfish and data/tablebase/5man.wdl"]
 fn trace_repeats_dependencies_after_cached_answers() -> Result<()> {
-    let path = crate::workspace_root().join("data/5man.wdl");
+    let path = crate::workspace_root().join("data/tablebase/5man.wdl");
     let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Trace)?;
     engine.send("position fen 7k/8/r7/8/8/4K3/1P6/R7 w - - 0 1")?;
     for _ in 0..2 {
@@ -44,7 +44,7 @@ fn trace_repeats_dependencies_after_cached_answers() -> Result<()> {
 fn coverage_cannot_rank_a_forced_capture_above_the_table_limit() -> Result<()> {
     // Kxa2 is forced. Every child of this five-piece root is covered by
     // four pieces, but Stockfish normally searches the root unaided.
-    let path = crate::workspace_root().join("data/4man.wdl");
+    let path = crate::workspace_root().join("data/tablebase/4man.wdl");
     let fen = "8/5pp1/8/8/8/8/r1k5/K7 w - - 0 1";
     let pos = fen
         .parse::<Fen>()?
@@ -66,7 +66,7 @@ fn coverage_cannot_rank_a_forced_capture_above_the_table_limit() -> Result<()> {
 #[test]
 #[ignore = "requires mise run benchmark-setup"]
 fn trace_preserves_search_results() -> Result<()> {
-    let path = crate::workspace_root().join("data/4man.wdl");
+    let path = crate::workspace_root().join("data/tablebase/4man.wdl");
     let starts = select(
         read_book(&crate::workspace_root().join(BOOK), None, false)?,
         42,
@@ -91,10 +91,10 @@ fn trace_preserves_search_results() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires mise run stockfish and data/4man.wdl"]
+#[ignore = "requires mise run stockfish and data/tablebase/4man.wdl"]
 fn probes_agree_with_rust() -> Result<()> {
     use tablebase_probe::{Tablebase, Wdl};
-    let dir = crate::workspace_root().join("data");
+    let dir = crate::workspace_root().join("data/tablebase");
     let path = if dir.join("5man.wdl").is_file() {
         dir.join("5man.wdl")
     } else {
@@ -155,9 +155,9 @@ fn probes_agree_with_rust() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires mise run stockfish and data/4man.wdl"]
+#[ignore = "requires mise run stockfish and data/tablebase/4man.wdl"]
 fn probes_inside_search() -> Result<()> {
-    let path = crate::workspace_root().join("data/4man.wdl");
+    let path = crate::workspace_root().join("data/tablebase/4man.wdl");
     let fen = "7k/8/8/8/8/8/p2K4/R5r1 w - - 0 1";
     let pos = fen
         .parse::<Fen>()?

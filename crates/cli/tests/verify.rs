@@ -161,11 +161,13 @@ fn verify_four(tb: &Tablebase, mat: Material<2>) -> u64 {
 }
 
 #[test]
-#[ignore = "checks all positions in generated data/4man.wdl, run in release mode"]
+#[ignore = "checks all positions in generated data/tablebase/4man.wdl, run in release mode"]
 fn verify_native_tables() {
     let start = Instant::now();
-    let tb =
-        Tablebase::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/4man.wdl")).unwrap();
+    let tb = Tablebase::load(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tablebase/4man.wdl"),
+    )
+    .unwrap();
     verify_small(&tb);
     verify_ep(&tb);
     let mut total = 0;
@@ -191,7 +193,7 @@ fn verify_five() {
     use shakmaty::EnPassantMode;
     use tablebase_probe::{Wdl, material_name};
 
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/5man.wdl");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tablebase/5man.wdl");
     assert!(path.metadata().unwrap().len() < 1_000_000_000);
     let tb = Tablebase::load(path).unwrap();
 
