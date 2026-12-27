@@ -13,12 +13,9 @@ use tablebase_probe::{
     index::{Layout, Plane, address, canonical, offset, transform},
 };
 
-// 0 draw, 1 mate, 2*n win in n, 2*n+1 loss in n. Unreachable squares
-// remain available as don't-cares to the final encoder.
-pub(super) const ILLEGAL: u8 = 255;
 const DRAW_ESCAPE: u8 = 255;
 
-fn code_wdl(v: u8) -> Wdl {
+pub(super) fn code_wdl(v: u8) -> Wdl {
     match v {
         0 => Wdl::Draw,
         ILLEGAL => panic!("queried illegal successor"),
@@ -46,6 +43,9 @@ where
             let (mat, i) = address(child.board(), child.turn());
             Ok(if mat == self.mat {
                 code_wdl(self.prefix[i])
+            } else if self.promotions.is_empty() {
+                // A targeted solve uses already encoded promotion classes.
+                return self.tb.probe_wdl(child);
             } else {
                 dense::read(&self.promotions[mat.id()], i)
             })
@@ -217,7 +217,7 @@ impl Graph<'_> {
     }
 }
 
-fn positions<const N: usize>(
+pub(super) fn positions<const N: usize>(
     mat: Material<N>,
     plane: Plane<N>,
     mut f: impl FnMut(usize, [Square; 2], Chess),
@@ -392,11 +392,7 @@ mod tests {
     #[test]
     #[ignore = "encodes classes twice to compare storage strategies, run in release mode"]
     fn dense_and_packets_agree() {
-        use crate::generate::{
-            encode,
-            policy::{Encoding, Policy},
-            sliders,
-        };
+        use tablebase_probe::compression::Policy;
         let base = sliders::sliders(true);
         for mat in [
             Material::new([Queen.of(White), Rook.of(Black)]),
@@ -404,9 +400,9 @@ mod tests {
         ] {
             let policy = Policy::for_material(mat);
             let (data, resets) = solve(mat, &base, &[], policy.pawn_rule);
-            let build = |encoding| {
+            let build = |encoding: Encoding| {
                 let mut records = base.records().to_vec();
-                records.extend(encode::class(encoding, mat, &data, &resets).unwrap());
+                records.extend(encoding.encode(mat, &data, &resets).unwrap());
                 Tablebase::from_records(records).unwrap()
             };
             let dense = build(Encoding::Dense);

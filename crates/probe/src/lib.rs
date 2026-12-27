@@ -8,14 +8,14 @@ use shakmaty::{
 };
 mod coverage;
 pub use material::material_name;
-pub mod codec;
-pub mod dense;
+pub mod compression;
 mod distance;
 pub mod ffi;
+pub mod format;
 pub mod index;
 pub mod material;
 pub mod rules;
-pub mod storage;
+mod storage;
 use rules::probe_kpk;
 pub use storage::Tablebase;
 

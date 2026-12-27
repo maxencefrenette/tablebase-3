@@ -61,11 +61,53 @@ impl Dense {
         let mut plies = vec![0; count];
         decoder.read_exact(&mut plies)?;
         if decoder.read(&mut [0])? != 0 {
-            return Err(crate::storage::invalid());
+            return Err(crate::format::invalid());
         }
         Ok(Self {
             losses: Losses::new(&bits, plies),
             bits,
         })
     }
+}
+
+#[cfg(feature = "encode")]
+use super::ILLEGAL;
+#[cfg(feature = "encode")]
+pub(super) fn encode(key: usize, data: &[u8]) -> io::Result<Vec<u8>> {
+    use std::io::Write;
+    // Illegal positions are never queried. Store them as draws so
+    // they cannot contribute to the rank of a subsequent real loss.
+    let mut out = zstd::stream::write::Encoder::new(Vec::new(), 19)?;
+    out.include_checksum(true)?;
+    out.write_all(&pack_wdl(data))?;
+    let losses: Vec<_> = data
+        .iter()
+        .filter(|&&v| v != ILLEGAL && v & 1 != 0)
+        .map(|v| v / 2)
+        .collect();
+    out.write_all(&losses)?;
+    Ok(crate::format::record(
+        key,
+        crate::format::Kind::Dense,
+        &out.finish()?,
+    ))
+}
+
+#[cfg(feature = "encode")]
+pub fn pack_wdl(values: &[u8]) -> Vec<u8> {
+    values
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| {
+            let mut bits = 0;
+            for (j, &v) in chunk.iter().enumerate() {
+                bits |= match v {
+                    0 | ILLEGAL => 0,
+                    _ => 1 + (v & 1),
+                } << (2 * j);
+            }
+            bits
+        })
+        .collect()
 }

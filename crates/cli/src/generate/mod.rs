@@ -1,11 +1,11 @@
 //! Generate classes in promotion dependency order, then encode each for its file.
-mod encode;
-mod policy;
+
 mod retrograde;
 mod sliders;
+mod target;
+pub use target::{Codec, Target};
 
-use policy::Encoding;
-use retrograde::{ILLEGAL, check, solve};
+use retrograde::{check, solve};
 use shakmaty::Role::*;
 pub use sliders::generate;
 use std::{
@@ -15,10 +15,11 @@ use std::{
     time::Instant,
 };
 use tablebase_probe::{
-    Tablebase, dense,
+    Tablebase,
+    compression::{Encoding, ILLEGAL, dense},
+    format,
     index::{Indexed, PLANE},
     material::Material,
-    storage,
 };
 
 fn dependencies<const N: usize>(m: Material<N>) -> Vec<Material<N>> {
@@ -34,24 +35,6 @@ fn dependencies<const N: usize>(m: Material<N>) -> Vec<Material<N>> {
         }
     }
     out
-}
-
-fn pack_wdl(values: &[u8]) -> Vec<u8> {
-    values
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| {
-            let mut bits = 0;
-            for (j, &v) in chunk.iter().enumerate() {
-                bits |= match v {
-                    0 | ILLEGAL => 0,
-                    _ => 1 + (v & 1),
-                } << (2 * j);
-            }
-            bits
-        })
-        .collect()
 }
 
 // Replace holes with the preceding value within the same side to move.
@@ -93,10 +76,10 @@ where
             let (mut data, resets) = solve(mat, tb, &promotions, encoder.pawn_rule());
             check(&data, mat, tb, &promotions);
             drop(promotions);
-            let out = encode::class(encoder, mat, &data, &resets)?;
+            let out = encoder.encode(mat, &data, &resets)?;
             drop(resets);
             fill(&mut data);
-            let projection = zstd::bulk::compress(&pack_wdl(&data), 1)?;
+            let projection = zstd::bulk::compress(&dense::pack_wdl(&data), 1)?;
             eprintln!(
                 "Solved {} in {:.1}s",
                 mat.name(),
@@ -144,14 +127,14 @@ pub fn generate_five(base: &Path, path: &Path, jobs: usize) -> io::Result<()> {
         ));
     }
     let tb = Tablebase::load(base)?;
-    let mut out = storage::Writer::new(File::create_new(path)?)?;
+    let mut out = format::Writer::new(File::create_new(path)?)?;
     out.append(tb.records())?;
     let three = path
         .with_file_name("3man.wdl")
         .metadata()
         .map_or(0, |f| f.len());
     let mut size =
-        storage::OVERHEAD as u64 + tb.records().len() as u64 + fs::metadata(base)?.len() + three;
+        format::OVERHEAD as u64 + tb.records().len() as u64 + fs::metadata(base)?.len() + three;
     generate_classes(&Material::<3>::classes(), &tb, jobs, |section| {
         size += section.len() as u64;
         if size >= 1_000_000_000 {

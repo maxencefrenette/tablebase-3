@@ -331,3 +331,32 @@ fn verify_five() {
         }
     }
 }
+
+#[test]
+#[ignore = "regenerates a class in both formats and verifies all probes"]
+fn targeted_round_trip() {
+    use std::{fs, process::Command};
+    let file = std::env::temp_dir().join(format!("tb-class-{}.wdl", std::process::id()));
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_tablebase-3"))
+            .args(args)
+            .arg("--tables")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    assert!(!file.exists());
+    run(&["generate", "--table", "KBBvK", "--compression", "dense"]);
+    let before = fs::read(&file).unwrap();
+    run(&["generate", "--table", "KBBvK", "--compression", "packets"]);
+    assert_ne!(before, fs::read(&file).unwrap());
+    run(&["verify", "--table", "KvKBB"]);
+    run(&["generate", "--table", "KBBvK", "--compression", "dense"]);
+    assert_eq!(before, fs::read(&file).unwrap());
+    fs::remove_file(file).unwrap();
+}

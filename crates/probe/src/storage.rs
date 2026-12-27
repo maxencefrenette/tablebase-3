@@ -1,8 +1,9 @@
-//! Flat archive of independent material records. The material key includes
-//! arity. Record headers contain three little-endian u32s (key, kind, size).
-//! The archive ends with a digest covering the headers and payloads.
+//! Load material records and dispatch probes.
+use crate::format::{self, Kind, Kind::*, OVERHEAD, Writer, invalid, record};
 use crate::{
-    BYTES, Wdl, codec, dense,
+    BYTES, Wdl,
+    compression::{dense, packets},
+    format::packet,
     index::{self, Indexed},
     material::{Material, material_name},
     rules,
@@ -11,7 +12,7 @@ use memmap2::Mmap;
 use shakmaty::{Board, Color, Color::*, Piece, Role::*};
 use std::{
     fs::File,
-    io::{self, Write},
+    io,
     ops::Range,
     path::Path,
     sync::{
@@ -19,55 +20,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-
-const MAGIC: &[u8; 8] = b"TBCLASS1";
-const SLIDER: u32 = 1;
-pub const DENSE: u32 = 2;
-pub const OUTCOMES: u32 = 3;
-pub const DISTANCES: u32 = 4;
-pub const BARE_KING: u32 = 5;
-pub const OVERHEAD: usize = MAGIC.len() + blake3::OUT_LEN;
-
-pub(crate) fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid material archive")
-}
-
-/// Stream records without retaining a second copy of the generated database.
-pub struct Writer<W> {
-    out: W,
-    hash: blake3::Hasher,
-}
-impl<W: Write> Writer<W> {
-    pub fn new(mut out: W) -> io::Result<Self> {
-        out.write_all(MAGIC)?;
-        Ok(Self {
-            out,
-            hash: blake3::Hasher::new(),
-        })
-    }
-    pub fn append(&mut self, records: &[u8]) -> io::Result<()> {
-        self.hash.update(records);
-        self.out.write_all(records)
-    }
-    pub fn finish(mut self) -> io::Result<()> {
-        self.out.write_all(self.hash.finalize().as_bytes())
-    }
-}
-
-pub fn record_header(key: usize, kind: u32, size: usize) -> [u8; 12] {
-    [key as u32, kind, size as u32]
-        .map(u32::to_le_bytes)
-        .as_flattened()
-        .try_into()
-        .unwrap()
-}
-
-pub fn record(key: usize, kind: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + payload.len());
-    out.extend(record_header(key, kind, payload.len()));
-    out.extend_from_slice(payload);
-    out
-}
 
 enum Source {
     Memory(Vec<u8>),
@@ -77,7 +29,7 @@ impl Source {
     fn records(&self) -> &[u8] {
         match self {
             Self::Memory(v) => v,
-            Self::Mapped(m) => &m[8..m.len() - 32],
+            Self::Mapped(m) => format::body(m),
         }
     }
 }
@@ -106,8 +58,8 @@ enum Geometry {
 pub(crate) struct Packets {
     geometry: Geometry,
     wdl: Range<usize>,
-    outcomes: codec::Outcomes,
-    pub losses: Option<(Range<usize>, codec::dtz::Distances)>,
+    outcomes: packets::Outcomes,
+    pub losses: Option<(Range<usize>, packets::dtz::Distances)>,
 }
 
 /// All representations share one material directory and one cache namespace.
@@ -115,8 +67,8 @@ pub struct Tablebase {
     source: Source,
     tables: Vec<Option<Table>>,
     max: usize,
-    masks: Mutex<codec::Cache>,
-    distances: Mutex<codec::dtz::Cache>,
+    masks: Mutex<packets::Cache>,
+    distances: Mutex<packets::dtz::Cache>,
     pub(crate) wins: Memo,
     wdl: Memo,
 }
@@ -160,7 +112,7 @@ impl Tablebase {
             if let Some(d) = plies {
                 v.extend_from_slice(&d[i * BYTES * 4..(i + 1) * BYTES * 4])
             }
-            records.extend(record(Material::new([role.of(White)]).key(), SLIDER, &v));
+            records.extend(record(Material::new([role.of(White)]).key(), Slider, &v));
         }
         Self::from_records(records).expect("valid slider tables")
     }
@@ -187,29 +139,28 @@ impl Tablebase {
         }
         // SAFETY: the database is immutable for the lifetime of its readers.
         let data = unsafe { Mmap::map(&f)? };
-        let (body, digest) = data.split_at(data.len() - 32);
-        if !body.starts_with(MAGIC) || blake3::hash(&body[8..]).as_bytes() != digest {
-            return Err(invalid());
-        }
+        format::validate(&data)?;
         Self::parse(Source::Mapped(data))
     }
 
     fn parse(source: Source) -> io::Result<Self> {
         let data = source.records();
-        let mut tables: Vec<Option<Table>> = (0..Material::<3>::END).map(|_| None).collect();
+        let mut tables: Vec<Option<Table>> = (0..format::first_key(4)).map(|_| None).collect();
         let pairs = Material::<2>::classes();
         let triples = Material::<3>::classes();
         let mut max = 3;
-        let mut pos = 0;
-        while pos < data.len() {
-            let header = data.get(pos..pos + 12).ok_or_else(invalid)?;
-            let word = |n: usize| u32::from_le_bytes(header[n..n + 4].try_into().unwrap());
-            let (key, kind, len) = (word(0) as usize, word(4), word(8) as usize);
-            pos += 12;
-            let range = pos..pos.checked_add(len).ok_or_else(invalid)?;
-            let payload = data.get(range.clone()).ok_or_else(invalid)?;
+        for record in format::records(data) {
+            let format::Record {
+                key,
+                kind,
+                payload: range,
+                ..
+            } = record?;
+            let pos = range.start;
+            let len = range.len();
+            let payload = &data[range.clone()];
             let entry = tables.get_mut(key).ok_or_else(invalid)?;
-            if kind == DISTANCES {
+            if kind == Distances {
                 let Some(Table {
                     repr: Representation::Packets(p),
                     ..
@@ -226,13 +177,13 @@ impl Tablebase {
                 };
                 p.losses = Some((
                     range,
-                    codec::dtz::Distances::load(payload, slots / codec::SIDE)?,
+                    packets::dtz::Distances::load(payload, slots / packet::SIDE)?,
                 ));
             } else {
                 if entry.is_some() {
                     return Err(invalid());
                 }
-                let (pieces, repr) = if kind == SLIDER {
+                let (pieces, repr) = if kind == Slider {
                     let mat = [Queen, Rook]
                         .map(|r| Material::new([r.of(White)]))
                         .into_iter()
@@ -267,7 +218,6 @@ impl Tablebase {
                 max = max.max(pieces.len());
                 *entry = Some(Table { key, pieces, repr });
             }
-            pos += len;
         }
         let mut dtz = true;
         for role in [Queen, Rook] {
@@ -310,10 +260,22 @@ impl Tablebase {
             source,
             tables,
             max,
-            masks: Mutex::new(codec::Cache::new()),
+            masks: Mutex::new(packets::Cache::new()),
             distances: Mutex::default(),
             wins: Memo::new(),
             wdl: Memo::new(),
+        })
+    }
+
+    /// Whether a material has stored or reconstructible distances.
+    /// None denotes a missing class. WDL-only classes return Some(false).
+    pub fn has_dtz(&self, key: usize) -> Option<bool> {
+        let table = self.tables.get(key)?.as_ref()?;
+        Some(match &table.repr {
+            Representation::Draw | Representation::Dense(_) => true,
+            Representation::Pawn(cache) => cache.is_some(),
+            Representation::Slider { plies, .. } => plies.is_some(),
+            Representation::Packets(p) => p.losses.is_some(),
         })
     }
 
@@ -427,7 +389,7 @@ impl Tablebase {
 fn load_class<const N: usize>(
     mat: Material<N>,
     geometry: Geometry,
-    kind: u32,
+    kind: Kind,
     range: Range<usize>,
     data: &[u8],
 ) -> io::Result<Representation>
@@ -435,14 +397,14 @@ where
     Material<N>: Indexed<N>,
 {
     match kind {
-        DENSE => Ok(Representation::Dense(dense::Dense::load(
+        Dense => Ok(Representation::Dense(dense::Dense::load(
             data,
             mat.layout().len(),
         )?)),
-        OUTCOMES | BARE_KING => Ok(Representation::Packets(Box::new(Packets {
+        Outcomes | BareKing => Ok(Representation::Packets(Box::new(Packets {
             geometry,
             wdl: range,
-            outcomes: codec::Outcomes::load(mat, data, kind == BARE_KING)?,
+            outcomes: packets::Outcomes::load(mat, data, kind == BareKing)?,
             losses: None,
         }))),
         _ => Err(invalid()),
@@ -470,14 +432,14 @@ impl Packets {
             });
         }
         let (mut value, flags) = outcomes.lookup(data, &tb.masks, mat, i)?;
-        if flags & codec::CAPTURES != 0 {
+        if flags & packet::CAPTURES != 0 {
             value = rules::captures(tb, board, turn, value)?
         }
         if value != Wdl::Win
-            && flags & codec::PUSH != 0
+            && flags & packet::PUSH != 0
             && rules::pawn_win(board, turn, |child| {
                 let (_, j) = index::address::<N>(child, !turn);
-                Some(outcomes.masks_at(data, &tb.masks, mat, j)?.0 == codec::FULL)
+                Some(outcomes.masks_at(data, &tb.masks, mat, j)?.0 == packet::FULL)
             })?
         {
             return Some(Wdl::Win);
@@ -494,7 +456,7 @@ impl Packets {
             .unwrap()
             .lookup(dist, tb.bytes(range), mat, i, || {
                 self.outcomes
-                    .losses(tb.bytes(&self.wdl), &tb.masks, mat, i / codec::SIDE)
+                    .losses(tb.bytes(&self.wdl), &tb.masks, mat, i / packet::SIDE)
             })
     }
 }
@@ -512,9 +474,9 @@ mod tests {
         rejects(records);
         rejects(&[0]);
         let m = Material::new([Rook.of(White), Rook.of(Black)]);
-        rejects(&record(m.key(), DISTANCES, &[]));
-        rejects(&record(m.key(), 99, &[]));
-        rejects(&record(usize::MAX, DENSE, &[]));
-        rejects(&record_header(m.key(), DENSE, 8));
+        rejects(&record(m.key(), Distances, &[]));
+        rejects(&[255; 12]);
+        rejects(&record(u32::MAX as usize, Dense, &[]));
+        rejects(&format::record_header(m.key(), Dense, 8));
     }
 }

@@ -1,11 +1,13 @@
 //! Train one entropy model per material and side to move. All predictions
 //! are lossless: a packet records the differences needed on legal squares.
-use super::policy::{Encoding, Policy};
-use std::io::{self, Write};
-use tablebase_probe::storage;
-use tablebase_probe::{codec::*, index::Indexed};
-use tablebase_probe::{material::Material, rules::by_king};
-
+use crate::{
+    compression::{ILLEGAL, Policy},
+    format::{self, Kind, packet::*},
+    index::{Indexed, PLANE},
+    material::Material,
+    rules::by_king,
+};
+use std::io;
 #[derive(Clone, Copy)]
 struct Symbol {
     model: u8,
@@ -114,16 +116,14 @@ impl Packets {
 
     fn record(&mut self, tag: u8, before: usize) -> io::Result<()> {
         let len = self.bytes.len() - before;
-        let code = u16::try_from((len << 4) | usize::from(tag))
-            .map_err(|_| io::Error::other("class packet exceeds 4095 bytes"))?;
-        self.directory.extend_from_slice(&code.to_le_bytes());
+        self.directory.extend_from_slice(&entry(tag, len)?);
         Ok(())
     }
 
     fn finish<const N: usize>(
         mut self,
         mat: Material<N>,
-        kind: u32,
+        kind: Kind,
         out: &mut Vec<u8>,
     ) -> io::Result<()>
     where
@@ -132,7 +132,7 @@ impl Packets {
         self.header.extend_from_slice(&self.directory);
         let header = zstd::bulk::compress(&self.header, 10)?;
         let size = 4 + header.len() + self.bytes.len();
-        out.extend(storage::record_header(mat.key(), kind, size));
+        out.extend(format::record_header(mat.key(), kind, size));
         out.extend_from_slice(&(header.len() as u32).to_le_bytes());
         out.extend_from_slice(&header);
         out.extend_from_slice(&self.bytes);
@@ -330,7 +330,7 @@ where
     let mut draw = [0; 64];
     let mut free = [0; 64];
     for (i, &v) in values.iter().enumerate() {
-        if v == super::ILLEGAL {
+        if v == ILLEGAL {
             continue;
         }
         let a = i / 64;
@@ -392,7 +392,7 @@ where
     let mut best = f64::INFINITY;
     let mut winner = (0, Histogram::new(0));
     let mut tokens = Tokens::default();
-    let count = data.len() / super::PLANE;
+    let count = data.len() / PLANE;
     for flags in [
         0,
         TRANSPOSE,
@@ -440,8 +440,8 @@ where
     (winner.0, Prices::learn(winner.1))
 }
 
-pub(super) fn class<const N: usize>(
-    encoding: Encoding,
+pub(in crate::compression) fn encode<const N: usize>(
+    policy: Policy,
     mat: Material<N>,
     data: &[u8],
     resets: &[u64],
@@ -449,20 +449,6 @@ pub(super) fn class<const N: usize>(
 where
     Material<N>: Indexed<N>,
 {
-    let Encoding::Packets(policy) = encoding else {
-        // Illegal positions are never queried. Store them as draws so
-        // they cannot contribute to the rank of a subsequent real loss.
-        let mut out = zstd::stream::write::Encoder::new(Vec::new(), 19)?;
-        out.include_checksum(true)?;
-        out.write_all(&super::pack_wdl(data))?;
-        let losses: Vec<_> = data
-            .iter()
-            .filter(|&&v| v != super::ILLEGAL && v & 1 != 0)
-            .map(|v| v / 2)
-            .collect();
-        out.write_all(&losses)?;
-        return Ok(storage::record(mat.key(), storage::DENSE, &out.finish()?));
-    };
     let mut out = Vec::new();
     wdl(data, resets, mat, policy, &mut out)?;
     if let Some(budget) = policy.dtz_tile_budget {
@@ -503,15 +489,15 @@ where
     packs.finish(
         mat,
         if policy.sides == 1 {
-            storage::BARE_KING
+            Kind::BareKing
         } else {
-            storage::OUTCOMES
+            Kind::Outcomes
         },
         out,
     )
 }
 
-use dtz::{KEYS, PACKED, SPLIT, SYMBOLS, tiles, walk};
+use super::dtz::walk;
 
 type Counts = [u32; SYMBOLS];
 
@@ -561,7 +547,7 @@ fn loss_packet(data: &[u8], threshold: u32) -> (u8, Plane) {
     let mut rows = [0u64; 64];
     let mut tag = 0;
     for (i, &v) in data.iter().enumerate() {
-        if v & 1 != 0 && v != super::ILLEGAL {
+        if v & 1 != 0 && v != ILLEGAL {
             rows[i / 64] |= 1 << (i % 64);
             let d = v / 2 + 1;
             if tag == 0 {
@@ -650,7 +636,7 @@ where
         }
         packs.record(tag, start)?;
     }
-    packs.finish(mat, storage::DISTANCES, out)
+    packs.finish(mat, Kind::Distances, out)
 }
 
 #[cfg(test)]
@@ -687,7 +673,7 @@ mod tests {
     #[test]
     fn king_wins_do_not_wrap_or_cross_the_halfmove_limit() {
         use shakmaty::{Square, attacks};
-        let mut values = [super::super::ILLEGAL; SIDE];
+        let mut values = [ILLEGAL; SIDE];
         let (a, b) = (Square::H1, Square::A8);
         let i = 64 * a.to_usize() + b.to_usize();
         values[i] = 199; // The defender loses in 99 plies.
@@ -706,7 +692,7 @@ mod tests {
 
     #[test]
     fn uniform_losses_need_no_distance_stream() {
-        let mut data = [super::super::ILLEGAL; SIDE];
+        let mut data = [ILLEGAL; SIDE];
         assert_eq!(loss_packet(&data, 128).0, 0);
         data[..512].fill(1);
         data[512..1024].fill(0);

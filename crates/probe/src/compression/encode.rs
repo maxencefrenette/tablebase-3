@@ -1,7 +1,12 @@
 //! Per-class choices for compressed sections. The reader follows the flags
 //! in each section, so tuning these defaults does not change old files.
+use crate::{index::Indexed, material::Material};
 use shakmaty::{Color::*, Role::*};
-use tablebase_probe::material::Material;
+use std::io;
+
+/// Solver bytes are 0 for draw, 1 for mate, 2*n for win in n and
+/// 2*n+1 for loss in n. Illegal slots are free for the codec to fill.
+pub const ILLEGAL: u8 = 255;
 
 // Reserve distances for all classes that reach the 100-ply horizon,
 // frequent endings and difficult conversions. All other classes retain WDL.
@@ -17,11 +22,26 @@ const DTZ: &[&str] = &[
 /// The format is selected before solving, since omitted wins require
 /// tracking which pawn advances achieve the final outcome.
 #[derive(Clone, Copy)]
-pub(super) enum Encoding {
+pub enum Encoding {
     Dense,
     Packets(Policy),
 }
 impl Encoding {
+    pub fn encode<const N: usize>(
+        self,
+        mat: Material<N>,
+        data: &[u8],
+        resets: &[u64],
+    ) -> io::Result<Vec<u8>>
+    where
+        Material<N>: Indexed<N>,
+    {
+        match self {
+            Self::Dense => super::dense::encode(mat.key(), data),
+            Self::Packets(policy) => super::packets::encode::encode(policy, mat, data, resets),
+        }
+    }
+
     pub fn select<const N: usize>(mat: Material<N>) -> Self {
         // Small classes fit in memory. Override individual materials here.
         if N <= 2 {
@@ -36,7 +56,7 @@ impl Encoding {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Policy {
+pub struct Policy {
     pub sides: usize,
     pub capture_rule: bool,
     pub king_rule: bool,

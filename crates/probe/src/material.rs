@@ -17,9 +17,6 @@ pub(crate) fn code(p: Piece) -> usize {
 
 impl<const N: usize> Material<N> {
     pub const IDS: usize = 10usize.pow(N as u32);
-    const START: usize = (Self::IDS - 1) / 9;
-    pub(crate) const END: usize = Self::START + Self::IDS;
-
     /// Non-kings in the same order as the squares in each index plane.
     pub fn pieces(self) -> [Piece; N] {
         self.0
@@ -70,7 +67,7 @@ impl<const N: usize> Material<N> {
     /// Disjoint across arities, including leading white pawns (digit zero).
     #[inline]
     pub fn key(self) -> usize {
-        Self::START + self.id()
+        crate::format::first_key(N) + self.id()
     }
 
     pub fn pawns(self) -> usize {

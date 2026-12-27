@@ -19,3 +19,24 @@ if [ ! -f data/5man.wdl ] && [ ! -f data/4man.wdl ] && [ ! -f data/3man.wdl ]; t
 fi
 target/release/tablebase-3 benchmark --count
 """
+
+[tasks.check]
+description = "Check formatting, lint both builds and run the regular tests"
+run = """
+cargo fmt --all -- --check
+cargo clippy -p tablebase-probe --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+"""
+
+[tasks.verify]
+description = "Build Stockfish and run all tests, generating missing archives if needed (can take hours)"
+depends = ["check", "benchmark-setup"]
+run = """
+if [ ! -f data/5man.wdl ]; then
+    target/release/tablebase-3 generate --five
+elif [ ! -f data/4man.wdl ]; then
+    target/release/tablebase-3 generate
+fi
+cargo test --release --workspace -- --ignored --test-threads=1
+"""

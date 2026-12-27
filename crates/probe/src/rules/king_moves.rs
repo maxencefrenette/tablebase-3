@@ -1,5 +1,5 @@
 use crate::{
-    codec::{Plane, SIDE},
+    format::packet::{Plane, SIDE},
     index::Indexed,
     material::Material,
 };

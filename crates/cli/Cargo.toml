@@ -9,5 +9,5 @@ fastrand = "2.5.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 shakmaty.workspace = true
-tablebase-probe.workspace = true
+tablebase-probe = {workspace=true,features=["encode"]}
 zstd.workspace = true

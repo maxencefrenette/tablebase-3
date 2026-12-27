@@ -5,16 +5,7 @@ use crate::index::Indexed;
 use shakmaty::{Bitboard, Color::*, Role, Square, attacks};
 use std::io;
 
-pub const SYMBOLS: usize = 105;
-pub const PACKED: u8 = 15;
-pub const SPLIT: u8 = 11;
-
-/// Constant distances have no coded tiles. Other packets have 1 to 16.
-pub fn tiles(tag: u8) -> usize {
-    if tag < SPLIT { 0 } else { 1 << (PACKED - tag) }
-}
-pub const KEYS: usize = 6 * 6 * 6 * 4 * 4 * 4 * 4;
-
+use crate::format::packet::{KEYS, SPLIT, tiles};
 #[derive(Clone, Copy)]
 pub struct Neighbors([u8; 5]);
 
@@ -63,6 +54,7 @@ impl Neighbors {
         self.0[..4].iter().copied().find(|&x| x != 0).unwrap_or(3)
     }
 
+    #[cfg(any(feature = "encode", test))]
     pub fn symbol(self, value: u8) -> u8 {
         if let Some(i) = self.0[..4].iter().position(|&x| x == value) {
             i as u8
@@ -155,10 +147,10 @@ pub(crate) struct Distances {
 impl Distances {
     pub fn load(data: &[u8], count: usize) -> io::Result<Self> {
         let (directory, mut header) = Directory::load(data, count, KEYS + 256 * 512)?;
-        if directory.entries.windows(2).any(|p| {
-            let tiled = (p[0] & 15) >= u32::from(SPLIT);
-            tiled != (p[0] >> 4 != p[1] >> 4)
-        }) {
+        if directory
+            .tags(0, count)
+            .any(|(tag, nonempty)| (tag >= SPLIT) != nonempty)
+        {
             return Err(invalid());
         }
         let model = header.get(KEYS..).ok_or_else(invalid)?;
@@ -401,6 +393,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::packet::{PACKED, SYMBOLS};
     use shakmaty::{CastlingMode, Chess, Role::*, Setup};
 
     #[test]
@@ -449,10 +442,7 @@ mod tests {
         let mut model = [0; 512];
         model[8..10].copy_from_slice(&(super::super::TOTAL as u16).to_le_bytes());
         let dist = Distances {
-            directory: Directory {
-                entries: vec![],
-                start: 0,
-            },
+            directory: Directory::default(),
             keys: vec![0; KEYS],
             models: Models::load(&model, 1).unwrap(),
         };

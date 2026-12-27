@@ -9,7 +9,7 @@ use shakmaty::{
 use std::collections::VecDeque;
 use tablebase_probe::{BYTES, Tablebase, block, index, slot};
 
-fn positions(role: Role, mut visit: impl FnMut(usize, Chess)) {
+pub(super) fn positions(role: Role, mut visit: impl FnMut(usize, Chess)) {
     for extra in Square::ALL {
         let Some(b) = block(role, extra) else {
             continue;

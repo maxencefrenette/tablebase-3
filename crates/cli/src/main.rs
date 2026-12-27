@@ -64,6 +64,64 @@ fn publish(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Res
     Ok(())
 }
 
+const TARGET_HELP: &str =
+    "usage: tablebase-3 generate --table NAME [--tables FILE] [--compression dense|packets]
+       tablebase-3 verify --table NAME [--tables FILE]
+Rebuild one stored class and missing dependencies, or compare every canonical
+legal position using Bellman checks for DTZ tables or regeneration for WDL-only
+tables. Defaults to the active archive in data/.
+A new --tables FILE starts with the slider tables. Use a release build.";
+
+fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
+    use tablebase_3::{Codec, Target};
+    if matches!(args,[s] if s=="-h"||s=="--help") {
+        println!("{TARGET_HELP}");
+        return Ok(());
+    }
+    let mut name = None;
+    let mut file = None;
+    let mut codec = Codec::Auto;
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else {
+            return Err(TARGET_HELP.into());
+        };
+        match flag.as_str() {
+            "--table" if name.is_none() => name = Some(value),
+            "--tables" if file.is_none() => file = Some(Path::new(value)),
+            "--compression" if !verify && codec == Codec::Auto => {
+                codec = match value.as_str() {
+                    "dense" => Codec::Dense,
+                    "packets" => Codec::Packets,
+                    _ => return Err(TARGET_HELP.into()),
+                }
+            }
+            _ => return Err(TARGET_HELP.into()),
+        }
+    }
+    let pieces = positions::material(name.ok_or(TARGET_HELP)?)?;
+    let target = Target::from_pieces(&pieces)?;
+    if verify {
+        return Ok(target.verify(&Tablebase::load(file.unwrap_or(default))?)?);
+    }
+    let base = file.unwrap_or(default);
+    let dir = base.parent().unwrap_or(Path::new("."));
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir)?;
+    }
+    // Never put a five-piece class in the four-piece base when starting
+    // from a smaller installation. An explicit archive is always updated in place.
+    let destination = active_archive(dir, pieces.len());
+    let path = file.unwrap_or(&destination);
+    let mut budget = 1_000_000_000u64;
+    for n in 3..=5 {
+        let other = dir.join(format!("{n}man.wdl"));
+        if other != path && other.try_exists()? {
+            budget = budget.saturating_sub(other.metadata()?.len())
+        }
+    }
+    publish(path, |out| target.generate(base, out, codec, budget))
+}
+
 fn generate(args: &[String], dir: &Path) -> Result<()> {
     const HELP: &str = "usage: tablebase-3 generate [--five [--jobs N]]
 Generate through four pieces. Add --five for all five-piece endings with
@@ -72,7 +130,7 @@ The default is up to four jobs. Use a release build.";
     let jobs = match args {
         [] => None,
         [opt] if opt == "--help" || opt == "-h" => {
-            println!("{HELP}");
+            println!("{HELP}\n\n{TARGET_HELP}");
             return Ok(());
         }
         [opt] if opt == "--five" => Some(
@@ -104,25 +162,32 @@ fn workspace_root() -> &'static Path {
         .unwrap()
 }
 
+fn active_archive(dir: &Path, minimum: usize) -> std::path::PathBuf {
+    (minimum + 1..=5)
+        .rev()
+        .map(|n| dir.join(format!("{n}man.wdl")))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| dir.join(format!("{minimum}man.wdl")))
+}
+
 fn main() -> Result<()> {
     const HELP: &str = "Usage: tablebase-3 <command> [options]
 
   generate           Generate native tables in data/ (add --five for five pieces)
+  verify             Verify a stored class (--table NAME)
   probe              Look up WDL or DTZ for a FEN
   benchmark          Measure Elo in paired Stockfish games
   benchmark-speed    Measure random WDL or DTZ probe throughput
 
 Run tablebase-3 benchmark --help for match options.";
     let dir = workspace_root().join("data");
-    let file = if dir.join("5man.wdl").exists() {
-        dir.join("5man.wdl")
-    } else if dir.join("4man.wdl").exists() {
-        dir.join("4man.wdl")
-    } else {
-        dir.join("3man.wdl")
-    };
+    let file = active_archive(&dir, 3);
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "verify" => targeted(rest, &file, true),
+        [cmd, rest @ ..] if cmd == "generate" && rest.iter().any(|a| a == "--table") => {
+            targeted(rest, &file, false)
+        }
         [cmd, rest @ ..] if cmd == "generate" => generate(rest, &dir),
         [cmd, rest @ ..] if cmd == "probe" => probe(rest, &file),
         [cmd, rest @ ..] if cmd == "benchmark" => benchmark::run(rest, &file),
