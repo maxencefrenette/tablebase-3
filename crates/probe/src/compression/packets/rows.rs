@@ -3,7 +3,8 @@
 //! solver order. The first mask contains all losses. The second stores
 //! wins except those recovered by the capture rule.
 //!
-//! A 28-byte entry gives a byte offset and three bitmaps. Bit i of each
+//! A 28-byte entry gives a 30-bit offset, two bits of king and square
+//! order (zero in older tables), and three bitmaps. Bit i of each
 //! change map marks a change after row i. The third map picks out runs
 //! encoded by a one-byte index into the 256 most frequent eligible words.
 //! Other runs store a 24-bit byte offset into an overlapping dictionary.
@@ -15,6 +16,7 @@ use crate::{
 use std::io;
 
 const ENTRY: usize = 28;
+const START: usize = (1 << 30) - 1;
 const HOT: usize = 256;
 const LIMIT: usize = 1 << 24;
 
@@ -49,7 +51,7 @@ impl Rows {
         for entry in entries.as_chunks::<ENTRY>().0 {
             let losses = mask(&entry[4..]);
             let wins = mask(&entry[12..]);
-            if word(entry) != pos || (losses | wins) >> 63 != 0 {
+            if word(entry) & START != pos || (losses | wins) >> 63 != 0 {
                 return Err(invalid());
             }
             let mut shorts = mask(&entry[20..]);
@@ -86,14 +88,16 @@ impl Rows {
     #[inline]
     pub(crate) fn lookup(&self, data: &[u8], i: usize) -> Wdl {
         let entry = &data[i / SIDE * ENTRY..][..ENTRY];
-        let start = word(entry);
+        let address = word(entry);
+        let start = address & START;
+        let (row, bit) = super::coordinates(i & 63, (i >> 6) & 63, (address >> 30) as u8);
         let losses = mask(&entry[4..]);
         let wins = mask(&entry[12..]);
         let shorts = mask(&entry[20..]);
-        let before = (1u64 << (i & 63)) - 1;
+        let before = (1u64 << row) - 1;
         let first = (losses & before).count_ones();
         let second = 1 + losses.count_ones() + (wins & before).count_ones();
-        let bit = 1u64 << ((i >> 6) & 63);
+        let bit = 1u64 << bit;
         let loss = self.row(data, start, shorts, first) & bit;
         let win = self.row(data, start, shorts, second) & bit;
         if loss != 0 {
@@ -109,7 +113,8 @@ impl Rows {
     // distance cache miss and use the ordinary legality filter.
     pub(crate) fn losses(&self, data: &[u8], packet: usize) -> Plane {
         let entry = &data[packet * ENTRY..];
-        let mut pos = word(entry);
+        let address = word(entry);
+        let mut pos = address & START;
         let mut shorts = mask(&entry[20..]);
         let mut ends = mask(&entry[4..]) | (1 << 63);
         let mut rows = [0; 64];
@@ -124,6 +129,7 @@ impl Rows {
             i = end;
             ends &= ends - 1;
         }
+        super::orient(&mut rows, (address >> 30) as u8);
         rows
     }
 }
@@ -132,13 +138,13 @@ impl Rows {
 use std::collections::HashMap;
 
 #[cfg(feature = "encode")]
-pub(super) fn encode(packets: impl Iterator<Item = [Plane; 2]>) -> io::Result<Vec<u8>> {
+pub(super) fn encode(packets: impl Iterator<Item = (u8, [Plane; 2])>) -> io::Result<Vec<u8>> {
     let mut entries = Vec::new();
     let mut codes = Vec::new();
     let mut ids = HashMap::new();
     let mut words = Vec::new();
     let mut freq = Vec::new();
-    for packet in packets {
+    for (order, packet) in packets {
         let start = codes.len();
         let changes = packet.map(|plane| {
             let mut changes = 0u64;
@@ -161,7 +167,7 @@ pub(super) fn encode(packets: impl Iterator<Item = [Plane; 2]>) -> io::Result<Ve
             }
             changes
         });
-        entries.push(changes);
+        entries.push((order, changes));
     }
     drop(ids);
     let (dictionary, offsets) = pack(&words);
@@ -179,8 +185,11 @@ pub(super) fn encode(packets: impl Iterator<Item = [Plane; 2]>) -> io::Result<Ve
     let mut out = vec![0; entries.len() * ENTRY];
     out.reserve(3 * codes.len() + HOT * 8 + dictionary.len());
     let mut codes = codes.into_iter();
-    for (i, [losses, wins]) in entries.into_iter().enumerate() {
-        let start = out.len() as u32;
+    for (i, (order, [losses, wins])) in entries.into_iter().enumerate() {
+        if out.len() > START || order >= 4 {
+            return Err(invalid());
+        }
+        let start = out.len() as u32 | (order as u32) << 30;
         let mut shorts = 0u64;
         let runs = 2 + losses.count_ones() + wins.count_ones();
         for run in 0..runs {
@@ -303,10 +312,39 @@ mod tests {
     }
 
     #[test]
+    fn all_orders_preserve_both_king_coordinates_and_dtz_losses() {
+        let loss: Plane = std::array::from_fn(|i| 0x9010_0004_2000_0100u64.rotate_left(i as u32));
+        let win: Plane = std::array::from_fn(|i| 0x0720_a000_0052_0000u64.rotate_right(i as u32));
+        let data = encode((0..4).map(|order| {
+            let mut masks = [loss, win];
+            for mask in &mut masks {
+                crate::format::packet::orient(mask, order);
+            }
+            (order, masks)
+        }))
+        .unwrap();
+        let rows = Rows::load(&data, 4).unwrap();
+        for packet in 0..4 {
+            assert_eq!(rows.losses(&data, packet), loss);
+            for i in 0..SIDE {
+                let bit = 1 << (i / 64);
+                let expected = if loss[i % 64] & bit != 0 {
+                    Wdl::Loss
+                } else if win[i % 64] & bit != 0 {
+                    Wdl::Win
+                } else {
+                    Wdl::Draw
+                };
+                assert_eq!(rows.lookup(&data, packet * SIDE + i), expected);
+            }
+        }
+    }
+
+    #[test]
     fn short_codes_stop_after_run_63() {
         let loss = std::array::from_fn(|i| 1 << i);
         let win = std::array::from_fn(|i| 1 << (63 - i));
-        let mut data = encode([[loss, win]].into_iter()).unwrap();
+        let mut data = encode([(0, [loss, win])].into_iter()).unwrap();
         let rows = Rows::load(&data, 1).unwrap();
         assert_eq!(mask(&data[20..]), !0);
         assert_eq!(rows.losses(&data, 0), loss);
@@ -330,8 +368,8 @@ mod tests {
     fn dictionary_round_trip_and_validation() {
         let runs = std::array::from_fn(|i| 0x0102030405060708u64.rotate_left((i / 3 * 8) as u32));
         let packets = [[[0; 64], [!0; 64]], [runs, [0; 64]], [[!0; 64], runs]];
-        let data = encode(packets.into_iter()).unwrap();
-        assert_eq!(data, encode(packets.into_iter()).unwrap());
+        let data = encode(packets.into_iter().map(|p| (0, p))).unwrap();
+        assert_eq!(data, encode(packets.into_iter().map(|p| (0, p))).unwrap());
         let n = packets.len();
         let table = Rows::load(&data, n).unwrap();
         for (i, [loss, _]) in packets.into_iter().enumerate() {

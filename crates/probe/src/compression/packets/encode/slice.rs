@@ -1,6 +1,6 @@
 //! Four possible answers per legal position: win, loss, draw and unknown.
 //! Mask priority is in that order. Never merge an unknown with a draw.
-use super::super::slices::{self, BLOCK, COUNT, RECOVER, TRANSPOSED};
+use super::super::slices::{self, BLOCK, COUNT, MODELS, ORIENTATION, RECOVER};
 use super::*;
 
 #[derive(Default, Clone, Copy)]
@@ -11,23 +11,6 @@ pub struct Row {
     pub draw: u64,
     pub winning_capture: u64,
     pub drawing_capture: u64,
-}
-
-pub(in crate::compression::packets) fn transpose(plane: &mut Plane) {
-    let mut step = 32;
-    let mut mask = 0xffff_ffffu64;
-    while step != 0 {
-        for group in plane.chunks_exact_mut(2 * step) {
-            let (a, b) = group.split_at_mut(step);
-            for (i, j) in a.iter_mut().zip(b) {
-                let delta = ((*i >> step) ^ *j) & mask;
-                *i ^= delta << step;
-                *j ^= delta;
-            }
-        }
-        step /= 2;
-        mask ^= mask << step;
-    }
 }
 
 fn masks(rows: &[Row; 64], recover: bool) -> [Plane; 6] {
@@ -46,69 +29,110 @@ fn masks(rows: &[Row; 64], recover: bool) -> [Plane; 6] {
     result
 }
 
-fn tokenize(tokens: &mut Tokens, planes: &[Plane; 6], prices: Option<&Prices>) -> u8 {
+/// Choose the cheaper king and square order independently for each mask.
+/// One entropy-coded symbol describes the whole packet, including the
+/// common case where every plane uses the same order.
+fn tokenize(
+    tokens: &mut Tokens,
+    scratch: &mut Tokens,
+    mut planes: [Plane; 6],
+    prices: Option<&Prices>,
+) -> (u8, u32) {
+    let offset = tokens.0.len();
+    tokens.emit(ORIENTATION, 0);
+    let mut order = 0;
     let mut tag = 0;
-    for (i, pair) in planes.as_chunks::<2>().0.iter().enumerate() {
-        let code = tokens.plane(&pair[0], &pair[1], prices);
+    let mut cost = 0;
+    for (i, pair) in planes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let start = tokens.0.len();
+        let mut best = u32::MAX;
+        let mut code = 0;
+        let mut chosen = 0;
+        for (mode, toggle) in ORDERS {
+            for p in pair.iter_mut() {
+                orient(p, toggle);
+            }
+            scratch.0.clear();
+            code = scratch.plane(&pair[0], &pair[1], prices);
+            let bits = prices.map_or(0, |p| {
+                scratch.0.iter().map(|s| p.get(s.model, s.value)).sum()
+            });
+            if bits < best {
+                best = bits;
+                chosen = mode;
+                tokens.0.truncate(start);
+                tokens.0.extend_from_slice(&scratch.0);
+            }
+            if code != MIXED || prices.is_none() {
+                break;
+            }
+        }
         tag |= code << (2 * i);
+        order |= chosen << (2 * i);
+        cost += best;
         if code == FULL {
             break;
         }
     }
-    tag
+    if tokens.0.len() == offset + 1 {
+        tokens.0.pop();
+    } else {
+        tokens.0[offset].value = order;
+    }
+    (tag, cost)
 }
 
 /// Encode one pair of pawn squares. Each group of 64 rows is indexed by
 /// the two mobile pieces, then side to move. Illegal squares are don't-cares.
 pub fn encode(rows: impl Fn(usize) -> [Row; 64]) -> io::Result<Staged> {
-    let mut sample = Histogram::new(WDL_MODELS);
+    let mut sample = Histogram::new(MODELS);
     let mut block = Tokens::default();
+    let mut scratch = Tokens::default();
     for i in (0..COUNT).step_by(13) {
         block.0.clear();
         let mut planes = masks(&rows(i), true);
-        tokenize(&mut block, &planes, None);
+        tokenize(&mut block, &mut scratch, planes, None);
         for p in &mut planes {
-            transpose(p)
+            orient(p, 1);
         }
-        tokenize(&mut block, &planes, None);
+        tokenize(&mut block, &mut scratch, planes, None);
+        sample.add(&block.0);
+    }
+    // The first sample prices plain rows and their transposes. Refine
+    // those estimates on the orientations the encoder actually chooses.
+    let pilot = Prices::learn(sample);
+    let mut sample = Histogram::new(MODELS);
+    for i in (0..COUNT).step_by(5) {
+        block.0.clear();
+        tokenize(
+            &mut block,
+            &mut scratch,
+            masks(&rows(i), true),
+            Some(&pilot),
+        );
         sample.add(&block.0);
     }
     let prices = Prices::learn(sample);
-    let mut freq = Histogram::new(WDL_MODELS);
+    let mut freq = Histogram::new(MODELS);
     let mut tokens = Tokens::default();
     let mut packets = Vec::with_capacity(COUNT);
     for i in 0..COUNT {
         let input = rows(i);
-        let mut best = u32::MAX;
-        let mut tag = 0;
         let start = tokens.0.len();
-        for recover in [true, false] {
-            let mut planes = masks(&input, recover);
-            for swapped in [false, true] {
-                if swapped {
-                    for p in &mut planes {
-                        transpose(p)
-                    }
-                }
-                block.0.clear();
-                let flags = tokenize(&mut block, &planes, Some(&prices));
-                let cost = block
-                    .0
-                    .iter()
-                    .map(|s| prices.get(s.model, s.value))
-                    .sum::<u32>()
-                    + if recover { 96 } else { 0 };
-                if cost < best {
-                    tag = flags
-                        | if recover { RECOVER } else { 0 }
-                        | if swapped { TRANSPOSED } else { 0 };
-                    best = cost;
-                    tokens.0.truncate(start);
-                    tokens.0.extend_from_slice(&block.0);
-                }
-                if best == 0 {
-                    break;
-                }
+        let (mut tag, cost) = tokenize(
+            &mut tokens,
+            &mut scratch,
+            masks(&input, false),
+            Some(&prices),
+        );
+        if cost > 96 {
+            block.0.clear();
+            let (flags, discounted) =
+                tokenize(&mut block, &mut scratch, masks(&input, true), Some(&prices));
+            if discounted + 96 <= cost {
+                tag = flags | RECOVER;
+                tokens.0.truncate(start);
+                tokens.0.extend_from_slice(&block.0);
             }
         }
         freq.add(&tokens.0[start..]);
@@ -141,7 +165,7 @@ impl Codebook {
     fn new(freq: &Histogram) -> io::Result<Self> {
         let mut header = Vec::new();
         let encoder = freq.finish(&mut header);
-        let models = super::super::Models::load(&header, WDL_MODELS)?;
+        let models = super::super::Models::load(&header, MODELS)?;
         let header = zstd::bulk::compress(&header, 5)?;
         Ok(Self {
             encoder,
@@ -150,7 +174,7 @@ impl Codebook {
         })
     }
     pub fn train<'a>(data: impl Iterator<Item = &'a Staged>) -> io::Result<Self> {
-        let mut freq = Histogram::new(WDL_MODELS);
+        let mut freq = Histogram::new(MODELS);
         for s in data {
             freq.add(&s.symbols)
         }

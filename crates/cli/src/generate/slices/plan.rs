@@ -21,6 +21,7 @@ const SELECTION: &[(&str, &[(&str, u8)])] = &[
             ("ab ac ag bc", 4),
             ("af ah bd bg cc cf", 6),
             ("ae be bf", 7),
+            ("cd", 9),
         ],
     ),
     (
@@ -30,12 +31,15 @@ const SELECTION: &[(&str, &[(&str, u8)])] = &[
             ("ac ag ah bb bf bg", 6),
             ("af cc cd", 7),
             ("ad bd cf", 8),
-            ("de", 9),
+            ("ae be de", 9),
         ],
     ),
-    ("KRPvKRP", &[("aa bb cc dd", 4), ("ah", 7)]),
+    ("KRPvKRP", &[("aa bb cc dd", 4), ("ag ah", 7)]),
     ("KRPvKBP", &[("aa ab ba bb cc dd", 4)]),
     ("KQPvKQP", &[("aa bb", 7)]),
+    ("KBPvKBP", &[("aa bb cc dd", 4)]),
+    ("KNPvKNP", &[("aa bb cc dd", 4)]),
+    ("KQPvKRP", &[("aa", 4), ("bb", 6)]),
 ];
 
 fn files(m: Material<4>) -> Option<&'static [(&'static str, u8)]> {
@@ -169,7 +173,9 @@ pub fn generate_six(base: &Path, path: &Path, jobs: usize, limit: u64) -> io::Re
         let section = encode(m, segments)?;
         bytes += section.len() as u64;
         if bytes >= limit {
-            return Err(io::Error::other("generated tables would reach 1 GB"));
+            return Err(io::Error::other(
+                "generated tables would reach 1 GB. If reusing older files, rebuild with generate --six --fresh",
+            ));
         }
         eprintln!("{}: {n} pawn placements, {} bytes", m.name(), section.len());
         out.append(&section)?;

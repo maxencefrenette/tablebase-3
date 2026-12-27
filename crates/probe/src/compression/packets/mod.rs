@@ -103,11 +103,14 @@ impl<'a> Decoder<'a> {
         let symbol = model.symbol[x as usize];
         let interval = model.intervals[symbol as usize];
         self.state = (interval >> 16) * (self.state >> SCALE) + x - (interval & 0xffff);
-        if self.state < 1 << 16
-            && let Some((rest, &low)) = self.bytes.split_last_chunk::<2>()
-        {
-            self.state = (self.state << 16) | u32::from(u16::from_le_bytes(low));
-            self.bytes = rest;
+        // Whether we need another word is hard to predict. Peek while
+        // data remains, then conditionally consume it without branching
+        // on each symbol's frequency.
+        if let Some((_, &low)) = self.bytes.split_last_chunk::<2>() {
+            let refill = self.state < 1 << 16;
+            let next = (self.state << 16) | u32::from(u16::from_le_bytes(low));
+            self.state = if refill { next } else { self.state };
+            self.bytes = &self.bytes[..self.bytes.len() - 2 * usize::from(refill)];
         }
         symbol
     }
@@ -130,7 +133,8 @@ impl<'a> Decoder<'a> {
                 let mut mask = 0;
                 let mut prev = 0;
                 while ranks != 0 {
-                    let byte = self.read(row::byte(prev, ranks)) ^ prev;
+                    let byte =
+                        self.read(row::byte(prev, ranks, self.models.0.len() >= WDL_MODELS)) ^ prev;
                     mask |= u64::from(byte) << (8 * ranks.trailing_zeros());
                     prev = byte;
                     ranks &= ranks - 1;
@@ -150,6 +154,15 @@ impl<'a> Decoder<'a> {
     ) -> Option<(usize, u8)> {
         while i < until {
             let op = self.read(row::instruction(context, i));
+            let op = if self.models.0.len() >= WDL_MODELS {
+                match op {
+                    0 => row::RUN + (63 - i) as u8,
+                    row::EMPTY => 0,
+                    _ => op,
+                }
+            } else {
+                op
+            };
             if op >= row::RUN {
                 let end = i + (op - row::RUN) as usize + 1;
                 if context >= row::AFTER_RUN || end > 64 {
@@ -297,9 +310,13 @@ impl Outcomes {
             return Err(invalid());
         }
         let turns = if bare { 1 } else { 2 };
-        let width = 1 + WDL_MODELS * 512;
-        let (directory, header) = Directory::load(data, turns * count, turns * width)?;
-        if header.len() != turns * width {
+        let (directory, header) =
+            Directory::load(data, turns * count, turns * (1 + WDL_MODELS * 512))?;
+        let width = header.len() / turns;
+        let models = width / 512;
+        if !matches!(models, LEGACY_MODELS | WDL_MODELS)
+            || header.len() != turns * (1 + models * 512)
+        {
             return Err(invalid());
         }
         let mut sides = Vec::with_capacity(turns);
@@ -325,7 +342,7 @@ impl Outcomes {
             }
             sides.push(Side {
                 flags,
-                models: Models::load(&spec[1..], WDL_MODELS)?,
+                models: Models::load(&spec[1..], models)?,
             });
         }
         Ok(Self { sides, directory })
@@ -485,8 +502,11 @@ mod tests {
 
     #[test]
     fn partial_masks_resume_after_runs_and_word_boundaries() {
-        let models =
-            Models::load(&8u16.to_le_bytes().repeat(256 * WDL_MODELS), WDL_MODELS).unwrap();
+        let models = Models::load(
+            &8u16.to_le_bytes().repeat(256 * LEGACY_MODELS),
+            LEGACY_MODELS,
+        )
+        .unwrap();
         // Eight zero rows followed by 56 full rows. With equal byte
         // frequencies the four instructions are 0, RUN+6, 1, RUN+54.
         let bytes = [0x40, 0x0c, 0, 0xc0, 5];

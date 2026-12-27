@@ -91,6 +91,15 @@ impl Policy {
     }
 }
 
+// Extra distance contexts pay off for large, asymmetric tables. The
+// frequent rook and queen exchanges keep the smaller, faster decoder.
+pub(super) fn local_distances<const N: usize>(mat: Material<N>) -> bool {
+    matches!(
+        mat.name().as_str(),
+        "KRPvKQ" | "KBBvKQ" | "KBNvKQ" | "KNNvKQ" | "KRBvKQ" | "KRNvKQ" | "KRBvKB" | "KRBvKN"
+    )
+}
+
 // The costly case is a long sequence of non-zeroing replies on
 // both sides, especially with major pieces. In pawn endings a reset
 // often resolves the probe before any child distances are needed.

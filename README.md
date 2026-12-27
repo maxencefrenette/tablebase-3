@@ -4,7 +4,7 @@ This is a highly optimized chess end-game tablebase that seeks to gain as much e
 
 ### Elo gains
 
-This is measures on Stockfish 17.1 at 1s+10ms using a 12-piece endgame opening book of 10 million positions.
+Measured against Stockfish 17 with probing disabled at 1s+10ms, using a book of 10 million positions.
 
 ![Endgame Elo gain over raw Stockfish by cumulative storage, with paired 95% confidence intervals](docs/frontier.svg)
 

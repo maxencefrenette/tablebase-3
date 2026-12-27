@@ -1,12 +1,18 @@
 //! Each pawn placement indexes independent packets of king pairs. The
 //! directory is accessed directly in the mapping. Each pair of files shares an
 //! immutable model, so probing never trains or decompresses a dictionary.
-use super::{Decoder, FULL, MIXED, Models, WDL_MODELS, invalid, row};
+use super::{Decoder, FULL, LEGACY_MODELS, MIXED, Models, WDL_MODELS, invalid, row};
 use crate::Wdl;
 use std::io;
 
 #[cfg(feature = "encode")]
 pub use super::encode::slice::{Codebook, Row, Staged, encode, encode_distances};
+
+// Legacy slices use the original WDL contexts and one TRANSPOSED bit.
+// New ones add 16 rank contexts and one symbol for the orientation of
+// each of the three masks. Constant packets still use no stream at all.
+pub(super) const ORIENTATION: u8 = WDL_MODELS as u8;
+pub(super) const MODELS: usize = ORIENTATION as usize + 1;
 
 pub(super) const COUNT: usize = 64 * 64 * 2;
 // A distance frame groups adjacent squares of the first mobile piece,
@@ -61,12 +67,42 @@ fn word(bytes: &[u8], i: usize) -> Option<usize> {
 // complete material, pawn placement, piece pair and side to move.
 const SLOTS: usize = 2048;
 #[derive(Default)]
-pub(crate) struct Cache(std::sync::Mutex<Vec<Decoded>>);
+pub(crate) struct Cache {
+    wdl: std::sync::Mutex<Vec<Decoded>>,
+    dtz: std::sync::Mutex<[Frame; 32]>,
+}
+
+// Several moves at a winning root revisit the same distance frame.
+// Each slot allocates at most 16 KiB, only on a successful probe.
+#[derive(Default)]
+struct Frame {
+    key: u64,
+    bytes: Vec<u8>,
+}
+
+impl Frame {
+    fn read(&mut self, key: u64, frame: &[u8], len: usize, offset: usize) -> Option<u8> {
+        if self.key != key {
+            self.key = 0;
+            self.bytes.resize(len, 0);
+            if zstd::bulk::decompress_to_buffer(frame, &mut self.bytes[..]).ok()? != len {
+                return None;
+            }
+            self.key = key;
+        }
+        self.bytes
+            .get(offset)
+            .copied()
+            .filter(|d| (1..=100).contains(d))
+    }
+}
+
 struct Decoded {
     id: u64,
     rows: [[u64; 64]; 3],
     decoded: [usize; 3],
     context: u8,
+    orientation: u8,
     state: u32,
     remaining: usize,
 }
@@ -78,17 +114,20 @@ impl Decoded {
             rows: [[0; 64]; 3],
             decoded: [0; 3],
             context: 0,
+            orientation: 0,
             state: 0,
             remaining: 0,
         }
     }
     // A later mixed plane follows the previous one in the same stream.
     // Consume earlier tails only if the requested answer needs that plane.
-    fn read(&mut self, tag: u8, d: &mut Decoder<'_>, x: usize, y: usize) -> Option<Option<Wdl>> {
+    fn read(&mut self, tag: u8, d: &mut Decoder<'_>, wk: usize, bk: usize) -> Option<Option<Wdl>> {
         for (j, wdl) in [Wdl::Win, Wdl::Loss, Wdl::Draw].into_iter().enumerate() {
             match tag >> (2 * j) & 3 {
                 FULL => return Some(Some(wdl)),
                 MIXED => {
+                    let order = self.orientation >> (2 * j);
+                    let (x, y) = super::coordinates(wk, bk, order);
                     if self.decoded[j] <= x {
                         for k in 0..=j {
                             if (tag >> (2 * k)) & 3 != MIXED {
@@ -123,14 +162,28 @@ impl Slice {
     pub fn load(data: &[u8]) -> io::Result<Self> {
         let directory = 4 + word(data, 0).ok_or_else(invalid)?;
         let header = data.get(4..directory).ok_or_else(invalid)?;
-        let frequencies = zstd::bulk::decompress(header, WDL_MODELS * 512)?;
-        let models = Models::load(&frequencies, WDL_MODELS)?;
+        let frequencies = zstd::bulk::decompress(header, MODELS * 512)?;
+        let count = frequencies.len() / 512;
+        if !matches!(count, LEGACY_MODELS | MODELS) {
+            return Err(invalid());
+        }
+        let models = Models::load(&frequencies, count)?;
         let size = word(data, directory + PACKETS - 4).ok_or_else(invalid)?;
         if directory + PACKETS + size != data.len() {
             return Err(invalid());
         }
         Ok(Self { models })
     }
+    fn orientation(&self, tag: u8, d: &mut Decoder<'_>) -> u8 {
+        if self.models.0.len() == MODELS {
+            d.read(ORIENTATION)
+        } else if tag & TRANSPOSED != 0 {
+            0b01_01_01
+        } else {
+            0
+        }
+    }
+
     fn lookup(&self, cache: &Cache, data: &[u8], address: u64) -> Option<(Option<Wdl>, bool)> {
         let key = address >> 12;
         let index = key as usize % COUNT;
@@ -138,11 +191,6 @@ impl Slice {
         let bk = address as usize & 63;
         let (tag, bytes) = packet(data, 4 + word(data, 0)?, index)?;
         let recover = tag & RECOVER != 0;
-        let (x, y) = if tag & TRANSPOSED == 0 {
-            (wk, bk)
-        } else {
-            (bk, wk)
-        };
         // Constant packets have no rANS payload.
         if tag & 0b10_10_10 == 0 {
             let answer = match tag & 63 {
@@ -155,7 +203,7 @@ impl Slice {
             return Some((answer, recover));
         }
         let index = (key as u32).wrapping_mul(0x9e3779b1) >> (32 - SLOTS.ilog2());
-        let mut guard = cache.0.lock().unwrap();
+        let mut guard = cache.wdl.lock().unwrap();
         if guard.is_empty() {
             guard.resize_with(SLOTS, Decoded::new);
         }
@@ -167,13 +215,15 @@ impl Slice {
                 models: &self.models,
             }
         } else {
+            let mut decoder = Decoder::new(bytes, &self.models)?;
             mask.decoded = [0; 3];
-            Decoder::new(bytes, &self.models)?
+            mask.orientation = self.orientation(tag, &mut decoder);
+            decoder
         };
         // Invalidate first. A malformed stream must never leave a valid
         // entry with a partially overwritten state.
         mask.id = 0;
-        let value = mask.read(tag, &mut decoder, x, y)?;
+        let value = mask.read(tag, &mut decoder, wk, bk)?;
         mask.id = key;
         mask.state = decoder.state;
         mask.remaining = decoder.bytes.len();
@@ -399,7 +449,7 @@ impl Table {
         Ok(())
     }
 
-    pub fn distance(&self, data: &[u8], board: &Board, turn: Color) -> Option<u8> {
+    pub fn distance(&self, cache: &Cache, data: &[u8], board: &Board, turn: Color) -> Option<u8> {
         let (data, address) = self.locate(data, board, turn)?;
         let i = swap_mobile((address >> 12) as usize % COUNT);
         let group = i / 4;
@@ -410,16 +460,20 @@ impl Table {
         if mask & bit == 0 || mask > 15 {
             return None;
         }
-        let mut buffer = [0u8; 4 * 4096];
-        let len = mask.count_ones() as usize * 4096;
-        if zstd::bulk::decompress_to_buffer(frame, &mut buffer[..len]).ok()? != len {
-            return None;
-        }
         let wk = address as usize >> 6 & 63;
         let bk = address as usize & 63;
         let packet = (mask & (bit - 1)).count_ones() as usize;
-        let d = buffer[packet * 4096 + bk * 64 + wk];
-        (1..=100).contains(&d).then_some(d)
+        // Material, canonical pawn pair and group uniquely identify a frame
+        // within the immutable archive. Grouping uses the swapped mobile order.
+        let key = (address >> 25) * DTZ_GROUPS as u64 + group as u64;
+        let mut frames = cache.dtz.lock().unwrap();
+        let index = key.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - frames.len().ilog2());
+        frames[index as usize].read(
+            key,
+            frame,
+            mask.count_ones() as usize * 4096,
+            packet * 4096 + bk * 64 + wk,
+        )
     }
 
     fn locate<'a>(&self, data: &'a [u8], board: &Board, turn: Color) -> Option<(&'a [u8], u64)> {
@@ -519,6 +573,7 @@ impl Slice {
         for i in 0..COUNT {
             let (tag, bytes) = packet(data, directory, i).ok_or_else(invalid)?;
             let mut decoder = Decoder::new(bytes, &self.models);
+            let orientation = decoder.as_mut().map_or(0, |d| self.orientation(tag, d));
             let mut sets = [[0; 64]; 3];
             for (j, plane) in sets.iter_mut().enumerate() {
                 match (tag >> (2 * j)) & 3 {
@@ -531,9 +586,7 @@ impl Slice {
                             .as_mut()
                             .and_then(|d| d.plane(plane, 0, row::START, 64))
                             .ok_or_else(invalid)?;
-                        if tag & TRANSPOSED != 0 {
-                            super::encode::slice::transpose(plane)
-                        }
+                        super::orient(plane, orientation >> (2 * j));
                     }
                     0 => (),
                     _ => return Err(invalid()),
@@ -570,6 +623,58 @@ impl Slice {
 #[cfg(all(test, feature = "encode"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distance_frame_reuse_and_failed_replacement() {
+        let mut frame = Frame::default();
+        let compressed = zstd::bulk::compress(&[0, 1, 100, 101], 1).unwrap();
+        assert_eq!(frame.read(7, &compressed, 4, 1), Some(1));
+        assert_eq!(frame.read(7, &[], 4, 2), Some(100));
+        assert_eq!(frame.read(7, &[], 4, 0), None);
+        assert_eq!(frame.read(7, &[], 4, 3), None);
+        // An invalid stream or length must leave neither key cached.
+        assert_eq!(frame.read(8, &compressed, 5, 1), None);
+        assert_eq!(frame.read(7, &[], 4, 1), None);
+        assert_eq!(frame.read(8, &[], 4, 1), None);
+        assert_eq!(frame.read(7, &compressed, 4, 1), Some(1));
+    }
+
+    #[test]
+    fn legacy_transpose_survives_failed_cache_replacement() {
+        let models = Models::load(
+            &8u16.to_le_bytes().repeat(256 * LEGACY_MODELS),
+            LEGACY_MODELS,
+        )
+        .unwrap();
+        let model = Slice { models };
+        // Eight empty rows, then 56 full rows. In the old transposed
+        // layout the black king picks the row for every plane.
+        let stream = [0x40, 0x0c, 0, 0xc0, 5];
+        let mut data = vec![0; 4 + PACKETS];
+        let tag = MIXED | TRANSPOSED;
+        data[8..10].copy_from_slice(&entry(tag, stream.len()).unwrap());
+        data.extend(stream);
+        let cache = Cache::default();
+        let key = 1u64 << 37;
+        let win = key | 16;
+        let unknown = key | (16 << 6);
+        assert_eq!(model.lookup(&cache, &data, unknown), Some((None, false)));
+        assert_eq!(
+            model.lookup(&cache, &data, win),
+            Some((Some(Wdl::Win), false))
+        );
+
+        // A different material maps to the same slot. An empty stream
+        // must not reset the cached row counts under the first key.
+        let mut broken = data.clone();
+        broken[8..10].copy_from_slice(&entry(tag, 0).unwrap());
+        assert_eq!(model.lookup(&cache, &broken, win | (1 << 44)), None);
+        assert_eq!(
+            model.lookup(&cache, &data, win),
+            Some((Some(Wdl::Win), false))
+        );
+    }
+
     // A synthetic packet with a different result on each of three
     // neighboring black king squares. All other coordinates are unknown.
     #[test]

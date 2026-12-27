@@ -1,13 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="450" viewBox="0 0 940 450" role="img">
-<title>Estimated endgame Elo gain over raw Stockfish by storage · 3024 color-reversed opening pairs per tier</title>
+<title>Estimated endgame Elo gain over raw Stockfish by storage · 1488 color-reversed opening pairs per tier</title>
 <rect width="940" height="450" fill="white"/>
 <g font-family="system-ui, sans-serif" font-size="14" fill="#171717">
 <text x="24" y="34" font-size="25" font-family="Georgia, serif">Endgame Elo gain over raw Stockfish</text>
-<text x="896" y="33" text-anchor="end">3024 pairs per tier · 95% bootstrap intervals</text>
-<path d="M72 314.00H896" stroke="#cccccc"/><text x="57" y="319.00" text-anchor="end">-5</text>
-<path d="M72 234.67H896" stroke="#333333"/><text x="57" y="239.67" text-anchor="end">0</text>
-<path d="M72 155.33H896" stroke="#cccccc"/><text x="57" y="160.33" text-anchor="end">5</text>
-<path d="M72 76.00H896" stroke="#cccccc"/><text x="57" y="81.00" text-anchor="end">10</text>
+<text x="896" y="33" text-anchor="end">1488 pairs per tier · 95% bootstrap intervals</text>
+<path d="M72 314.00H896" stroke="#cccccc"/><text x="57" y="319.00" text-anchor="end">-4</text>
+<path d="M72 266.40H896" stroke="#cccccc"/><text x="57" y="271.40" text-anchor="end">-2</text>
+<path d="M72 218.80H896" stroke="#333333"/><text x="57" y="223.80" text-anchor="end">0</text>
+<path d="M72 171.20H896" stroke="#cccccc"/><text x="57" y="176.20" text-anchor="end">2</text>
+<path d="M72 123.60H896" stroke="#cccccc"/><text x="57" y="128.60" text-anchor="end">4</text>
+<path d="M72 76.00H896" stroke="#cccccc"/><text x="57" y="81.00" text-anchor="end">6</text>
 <path d="M72.00 314v5" stroke="#171717"/><text x="72.00" y="339" text-anchor="middle">0</text>
 <path d="M236.80 314v5" stroke="#171717"/><text x="236.80" y="339" text-anchor="middle">200</text>
 <path d="M401.60 314v5" stroke="#171717"/><text x="401.60" y="339" text-anchor="middle">400</text>
@@ -15,21 +17,21 @@
 <path d="M731.20 314v5" stroke="#171717"/><text x="731.20" y="339" text-anchor="middle">800</text>
 <path d="M896.00 314v5" stroke="#171717"/><text x="896.00" y="339" text-anchor="middle">1000</text>
 <text x="484" y="364" text-anchor="middle" font-weight="600">Cumulative storage (MB)</text>
-<path d="M72 234.67 L156.45 149.89 L502.77 149.89 L889.93 212.79 H896" fill="none" stroke="#1f77b4" stroke-width="2"/>
-<circle cx="72" cy="234.67" r="4" fill="#1f77b4"/>
-<path d="M156.45 220.99V78.76m-8 0h16 M156.45 220.99m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="156.45" cy="149.89" r="7" fill="#1f77b4" stroke="white"/>
-<g text-anchor="middle"><text x="119" y="400" font-weight="600">small · 102.5 MB</text>
-<text x="119" y="425">+5.34 Elo  [+0.9, +9.8]</text></g>
-<path d="M502.77 219.17V79.67m-8 0h16 M502.77 219.17m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="502.77" cy="149.89" r="7" fill="#1f77b4" stroke="white"/>
-<g text-anchor="middle"><text x="353" y="400" font-weight="600">medium · 522.8 MB</text>
-<text x="353" y="425">+5.34 Elo  [+1.0, +9.8]</text></g>
-<path d="M889.93 282.98V143.51m-8 0h16 M889.93 282.98m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="889.93" cy="212.79" r="7" fill="#1f77b4" stroke="white"/>
-<g text-anchor="middle"><text x="587" y="400" font-weight="600">large · 992.6 MB</text>
-<text x="587" y="425">+1.38 Elo  [-3.0, +5.7]</text></g>
+<path d="M72 218.80 L151.55 204.91 L485.85 196.57 L895.93 221.58 H896" fill="none" stroke="#1f77b4" stroke-width="2"/>
+<circle cx="72" cy="218.80" r="4" fill="#1f77b4"/>
+<path d="M151.55 291.04V118.77m-8 0h16 M151.55 291.04m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="151.55" cy="204.91" r="7" fill="#1f77b4" stroke="white"/>
+<g text-anchor="middle"><text x="119" y="400" font-weight="600">small · 96.5 MB</text>
+<text x="119" y="425">+0.58 Elo  [-3.0, +4.2]</text></g>
+<path d="M485.85 285.49V107.65m-8 0h16 M485.85 285.49m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="485.85" cy="196.57" r="7" fill="#1f77b4" stroke="white"/>
+<g text-anchor="middle"><text x="353" y="400" font-weight="600">medium · 502.2 MB</text>
+<text x="353" y="425">+0.93 Elo  [-2.8, +4.7]</text></g>
+<path d="M895.93 313.27V132.66m-8 0h16 M895.93 313.27m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="895.93" cy="221.58" r="7" fill="#1f77b4" stroke="white"/>
+<g text-anchor="middle"><text x="587" y="400" font-weight="600">large · 999.9 MB</text>
+<text x="587" y="425">-0.12 Elo  [-4.0, +3.6]</text></g>
 <g text-anchor="middle"><text x="821" y="400" font-weight="600">Normalized AUC</text>
-<text x="821" y="425">+4.11 Elo  [+1.6, +6.6]</text></g>
+<text x="821" y="425">+0.54 Elo  [-1.5, +2.6]</text></g>
 </g>
 </svg>

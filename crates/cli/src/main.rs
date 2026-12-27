@@ -143,12 +143,14 @@ fn archive_budget(dir: &Path, path: &Path) -> std::io::Result<u64> {
 }
 
 fn generate(args: &[String], dir: &Path) -> Result<()> {
-    const HELP: &str = "usage: tablebase-3 generate [--five | --six] [--jobs N] [--out DIR]
+    const HELP: &str =
+        "usage: tablebase-3 generate [--five | --six [--fresh]] [--jobs N] [--out DIR]
        tablebase-3 generate --tiers [--tables FILE] [--plan FILE] [--out DIR]
 Generate through four pieces. --five rebuilds complete five-piece coverage
 with selected distances. --six builds all three tiers with partial six-piece
-coverage, reusing the five-piece base if available. --tiers redistributes
-existing records without solving. Each solver job can use around 2 GiB.
+coverage, reusing the five-piece base if available. Use --six --fresh to
+rebuild every tier after a compression change. --tiers redistributes existing
+records without solving. Each solver job can use around 2 GiB.
 The default is up to four jobs. Use a release build.";
     let mut options = args.to_vec();
     let mut output = dir.to_owned();
@@ -156,6 +158,15 @@ The default is up to four jobs. Use a release build.";
         output = options.get(i + 1).ok_or(HELP)?.into();
         options.drain(i..i + 2);
     }
+    let fresh = if let Some(i) = options.iter().position(|a| a == "--fresh") {
+        options.remove(i);
+        if options.first().is_none_or(|a| a != "--six") {
+            return Err("--fresh requires --six".into());
+        }
+        true
+    } else {
+        false
+    };
     let dir = &output;
     let args = options.as_slice();
     let jobs = match args {
@@ -183,9 +194,9 @@ The default is up to four jobs. Use a release build.";
     if args.first().is_some_and(|s| s == "--six") {
         let jobs = jobs.unwrap();
         return tiers::rebuild(dir, |stage, out| {
-            let base = if full.is_file() {
+            let base = if !fresh && full.is_file() {
                 full
-            } else if archive.is_file() {
+            } else if !fresh && archive.is_file() {
                 archive
             } else {
                 let four = stage.join("4man.wdl");

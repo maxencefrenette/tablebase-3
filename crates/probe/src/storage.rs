@@ -444,7 +444,12 @@ impl Tablebase {
         let Representation::Slices(_, p) = &table.repr else {
             return None;
         };
-        p.distance(self.bytes(p.distances.as_ref()?), board, turn)
+        p.distance(
+            &self.slice_cache,
+            self.bytes(p.distances.as_ref()?),
+            board,
+            turn,
+        )
     }
 
     pub(crate) fn lookup(&self, board: &Board, turn: Color) -> Option<Wdl> {

@@ -197,7 +197,7 @@ fn changes(mask: u64, reference: u8, square: u8, mut emit: impl FnMut(u8, u8)) {
             let mut prev = 0;
             while ranks != 0 {
                 let byte = (mask >> (8 * ranks.trailing_zeros())) as u8;
-                emit(row::byte(prev, ranks), prev ^ byte);
+                emit(row::byte(prev, ranks, true), prev ^ byte);
                 prev = byte;
                 ranks &= ranks - 1;
             }
@@ -205,31 +205,32 @@ fn changes(mask: u64, reference: u8, square: u8, mut emit: impl FnMut(u8, u8)) {
     }
 }
 
-impl Tokens {
-    // Merge consecutive rows while their required bits are compatible.
-    // Remaining holes inherit the chosen reference at no additional cost.
-    fn plane(&mut self, yes: &Plane, no: &Plane, prices: Option<&Prices>) -> u8 {
-        self.plane_rows(yes, no, prices).0
+// Merge consecutive rows while their required bits are compatible.
+// The two codecs fill the remaining holes differently.
+fn run(yes: &Plane, no: &Plane, i: usize) -> (usize, u64, u64) {
+    let (mut ones, mut zeros) = (yes[i], no[i]);
+    let mut end = i + 1;
+    while end < 64 && (ones & no[end]) | (zeros & yes[end]) == 0 {
+        ones |= yes[end];
+        zeros |= no[end];
+        end += 1;
     }
+    (end, ones, zeros)
+}
 
-    fn plane_rows(&mut self, yes: &Plane, no: &Plane, prices: Option<&Prices>) -> (u8, Plane) {
+impl Tokens {
+    fn plane(&mut self, yes: &Plane, no: &Plane, prices: Option<&Prices>) -> u8 {
         if yes.iter().all(|&x| x == 0) {
-            return (0, [0; 64]);
+            return 0;
         }
         if no.iter().all(|&x| x == 0) {
-            return (FULL, [!0; 64]);
+            return FULL;
         }
         let mut rows = [0u64; 64];
         let mut context = row::START;
         let mut i = 0;
         while i < 64 {
-            let (mut ones, mut zeros) = (yes[i], no[i]);
-            let mut end = i + 1;
-            while end < 64 && (ones & no[end]) | (zeros & yes[end]) == 0 {
-                ones |= yes[end];
-                zeros |= no[end];
-                end += 1;
-            }
+            let (end, ones, zeros) = run(yes, no, i);
             let delta = |base: u64| (base ^ ones) & (ones | zeros);
             let mut best = u32::MAX;
             let mut op = 0;
@@ -238,6 +239,11 @@ impl Tokens {
             let mut try_row = |base: u64, code: u8, penalty: u32| {
                 let diff = delta(base);
                 let instruction = code + row::XOR * u8::from(diff != 0);
+                let instruction = if instruction == 0 {
+                    row::EMPTY
+                } else {
+                    instruction
+                };
                 let cost = if let Some(prices) = prices {
                     let mut bits = prices.get(row::instruction(context, i), instruction);
                     if bits >= best {
@@ -279,13 +285,17 @@ impl Tokens {
             if end > i + 1 {
                 self.emit(
                     row::instruction(context, i + 1),
-                    row::RUN + (end - i - 2) as u8,
+                    if end == 64 {
+                        0
+                    } else {
+                        row::RUN + (end - i - 2) as u8
+                    },
                 );
                 context += row::AFTER_RUN;
             }
             i = end;
         }
-        (MIXED, rows)
+        MIXED
     }
 }
 
@@ -308,15 +318,13 @@ fn change_cost(x: u64) -> u32 {
     }
 }
 
-fn packet<const N: usize>(
+fn constraints<const N: usize>(
     data: &[u8],
     resets: &[u64],
     mat: Material<N>,
     number: usize,
     flags: u8,
-    tokens: &mut Tokens,
-    prices: Option<&Prices>,
-) -> (u8, [Plane; 2])
+) -> ([Plane; 4], bool)
 where
     Material<N>: Indexed<N>,
 {
@@ -362,24 +370,41 @@ where
         }
     }
     let wins = std::array::from_fn(|i| win[i] & !free[i]);
-    let mut plane = |a: &Plane, b: &Plane| tokens.plane_rows(a, b, prices);
-    let ((first, a), (second, b)) = if flags & LOSS_FIRST != 0 {
+    let masks = if flags & LOSS_FIRST != 0 {
         // A DTZ packet needs all real losses, even before checking resets.
-        (
-            plane(&loss, &std::array::from_fn(|i| win[i] | draw[i])),
-            plane(&wins, &draw),
-        )
+        [loss, std::array::from_fn(|i| win[i] | draw[i]), wins, draw]
     } else {
-        (
-            plane(&wins, &std::array::from_fn(|i| loss[i] | draw[i])),
-            plane(&loss, &std::array::from_fn(|i| draw[i] & !free[i])),
-        )
+        [
+            wins,
+            std::array::from_fn(|i| loss[i] | draw[i]),
+            loss,
+            std::array::from_fn(|i| draw[i] & !free[i]),
+        ]
     };
-    let mut tag = first | second << 2;
+    (masks, used)
+}
+
+fn packet<const N: usize>(
+    data: &[u8],
+    resets: &[u64],
+    mat: Material<N>,
+    number: usize,
+    flags: u8,
+    tokens: &mut Tokens,
+    prices: Option<&Prices>,
+) -> u8
+where
+    Material<N>: Indexed<N>,
+{
+    let ([yes, no, yes2, no2], used) = constraints(data, resets, mat, number, flags);
+    let first = tokens.plane(&yes, &no, prices);
+    let second = tokens.plane(&yes2, &no2, prices);
+    let tag = first | second << 2;
     if used && second != FULL {
-        tag ^= 15;
+        tag ^ 15
+    } else {
+        tag
     }
-    (tag, [a, b])
 }
 
 fn choose<const N: usize>(
@@ -443,8 +468,40 @@ where
     (winner.0, Prices::learn(winner.1))
 }
 
-// Use the same run merging and hole filling as entropy-coded packets,
-// retaining their masks directly instead of coding a stream of deltas.
+// Direct rows pay for each run plus the number of distinct dictionary
+// words. Prefer uniform rows, then sparse masks or their complements.
+// This also makes different packets more likely to reuse the same words.
+fn direct(mut masks: [Plane; 4]) -> (u8, [Plane; 2]) {
+    let mut best = usize::MAX;
+    let mut selected = (0, [[0; 64]; 2]);
+    for (order, toggle) in ORDERS {
+        for p in &mut masks {
+            orient(p, toggle)
+        }
+        let mut cost = 0;
+        let mut planes = [[0; 64]; 2];
+        for (rows, [yes, no]) in planes.iter_mut().zip(masks.as_chunks::<2>().0) {
+            let mut i = 0;
+            while i < 64 {
+                let (end, ones, zeros) = run(yes, no, i);
+                let n = ones.count_ones().min(zeros.count_ones());
+                cost += if n == 0 { 1 } else { 3 + n.min(6) as usize / 2 };
+                rows[i..end].fill(if ones.count_ones() <= zeros.count_ones() {
+                    ones
+                } else {
+                    !zeros
+                });
+                i = end;
+            }
+        }
+        if cost < best {
+            best = cost;
+            selected = (order, planes);
+        }
+    }
+    selected
+}
+
 pub(in crate::compression) fn rows<const N: usize>(
     mat: Material<N>,
     data: &[u8],
@@ -455,21 +512,9 @@ where
 {
     let policy = Policy::for_material(mat);
     let budget = policy.dtz_tile_budget.ok_or_else(invalid)?;
-    let prices = [0, 1].map(|side| choose(data, resets, mat, side, policy).1);
-    let mut tokens = Tokens::default();
     let payload = super::rows::encode((0..data.len() / SIDE).map(|i| {
-        tokens.0.clear();
         let flags = TRANSPOSE | CAPTURES | LOSS_FIRST;
-        packet(
-            data,
-            resets,
-            mat,
-            i,
-            flags,
-            &mut tokens,
-            Some(&prices[i & 1]),
-        )
-        .1
+        direct(constraints(data, resets, mat, i, flags).0)
     }))?;
     let mut out = format::record(mat.key(), Kind::Rows, &payload);
     distances(data, mat, budget, &mut out)?;
@@ -513,7 +558,7 @@ where
         let mut packets = Vec::new();
         for i in (side..data.len() / SIDE).step_by(2) {
             let before = tokens.0.len();
-            let (tag, _) = packet(data, resets, mat, i, flags, &mut tokens, Some(&prices));
+            let tag = packet(data, resets, mat, i, flags, &mut tokens, Some(&prices));
             freq.add(&tokens.0[before..]);
             packets.push((tag, before..tokens.0.len()));
         }
@@ -533,7 +578,7 @@ where
     )
 }
 
-use super::dtz::walk;
+use super::dtz::{LOCAL_KEYS, walk, winner};
 
 type Counts = [u32; SYMBOLS];
 
@@ -552,7 +597,7 @@ fn group(counts: &[Counts]) -> (Vec<u8>, Histogram) {
     active.sort_unstable_by_key(|&(key, n)| (std::cmp::Reverse(n), key));
     let k = active.len().clamp(1, 192);
     let mut groups = Histogram::new(k);
-    let mut keys = vec![0; KEYS];
+    let mut keys = vec![0; counts.len()];
     for (row, &(key, _)) in groups.0.iter_mut().zip(&active) {
         row[..SYMBOLS].copy_from_slice(&counts[key]);
     }
@@ -607,14 +652,15 @@ fn loss_packet(data: &[u8], threshold: u32) -> (u8, Plane) {
 
 fn visit_tile(
     part: &[u8],
+    winner: Option<shakmaty::Color>,
     rows: &Plane,
     count: usize,
     tile: usize,
     mut emit: impl FnMut(usize, u8),
 ) {
-    walk(rows, count, tile, |i, n| {
+    walk(rows, count, tile, winner, |i, n, key| {
         let value = part[i] / 2 + 1;
-        emit(n.key(), n.symbol(value));
+        emit(key, n.symbol(value));
         Some(value)
     })
     .unwrap();
@@ -632,14 +678,26 @@ where
     // Count once, then encode one tile at a time. Keeping every intermediate
     // symbol and context would cost up to 800 MB per generation worker.
 
-    let mut counts = vec![[0; SYMBOLS]; KEYS];
-    for part in data.as_chunks::<SIDE>().0 {
+    let key_count = if crate::compression::encode::local_distances(mat) {
+        LOCAL_KEYS
+    } else {
+        KEYS
+    };
+    let mut counts = vec![[0; SYMBOLS]; key_count];
+    for (idx, part) in data.as_chunks::<SIDE>().0.iter().enumerate() {
         let (tag, rows) = loss_packet(part, budget);
         let count = tiles(tag);
         for tile in 0..count {
-            visit_tile(part, &rows, count, tile, |key, value| {
-                counts[key][value as usize] += 1;
-            });
+            visit_tile(
+                part,
+                winner(key_count, idx),
+                &rows,
+                count,
+                tile,
+                |key, value| {
+                    counts[key][value as usize] += 1;
+                },
+            );
         }
     }
     let (header, freq) = group(&counts);
@@ -651,15 +709,22 @@ where
     let encoder = freq.finish(&mut packs.header);
     let mut tokens = Tokens::default();
     let mut bytes = Vec::new();
-    for part in data.as_chunks::<SIDE>().0 {
+    for (idx, part) in data.as_chunks::<SIDE>().0.iter().enumerate() {
         let (tag, rows) = loss_packet(part, budget);
         let count = tiles(tag);
         let start = packs.bytes.len();
         for tile in 0..count {
             tokens.0.clear();
-            visit_tile(part, &rows, count, tile, |key, value| {
-                tokens.emit(packs.header[key], value);
-            });
+            visit_tile(
+                part,
+                winner(key_count, idx),
+                &rows,
+                count,
+                tile,
+                |key, value| {
+                    tokens.emit(packs.header[key], value);
+                },
+            );
             bytes.clear();
             encoder.write(&tokens.0, &mut bytes);
             if tile + 1 < count {

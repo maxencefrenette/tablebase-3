@@ -2,10 +2,23 @@
 //! the distance itself and the distribution of the remaining errors.
 use super::{Decoder, Directory, Material, Models, Plane, SIDE, invalid};
 use crate::index::Indexed;
-use shakmaty::{Bitboard, Color::*, Role, Square, attacks};
+use shakmaty::{Bitboard, Color, Color::*, Role, Square, attacks};
 use std::io;
 
 use crate::format::packet::{KEYS, SPLIT, tiles};
+
+// Local streams distinguish an immediate neighbor on either file axis
+// from one further away. Four key banks also make the new header longer
+// than any legal legacy header, even with all 256 frequency models.
+pub(super) const LOCAL_KEYS: usize = 4 * KEYS;
+const _: () = assert!(LOCAL_KEYS > KEYS + 256 * 512);
+
+// Packet bit zero is the losing side to move. The cache prepends
+// material bits above the packet number and preserves this bit.
+pub(super) fn winner(keys: usize, packet: usize) -> Option<Color> {
+    (keys == LOCAL_KEYS).then_some(if packet & 1 == 0 { Black } else { White })
+}
+
 #[derive(Clone, Copy)]
 pub struct Neighbors([u8; 5]);
 
@@ -95,7 +108,8 @@ pub fn walk(
     rows: &[u64],
     count: usize,
     tile: usize,
-    mut visit: impl FnMut(usize, Neighbors) -> Option<u8>,
+    winner: Option<Color>,
+    mut visit: impl FnMut(usize, Neighbors, usize) -> Option<u8>,
 ) -> Option<()> {
     let (white, black) = subdivisions(count);
     let mask = match black {
@@ -124,8 +138,23 @@ pub fn walk(
                 let x = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let i = r * 64 + x;
-                let n = Neighbors([columns[x], left, ranks[i % 512], above[i % 8], prev[x]]);
-                let v = visit(i, n)?;
+                // Predict from the winning king first. Older packets
+                // always used White first and a single bank of keys.
+                let white_file = columns[x];
+                let white_rank = ranks[i % 512];
+                let black_rank = above[i % 8];
+                let n = if winner == Some(Black) {
+                    Neighbors([left, white_file, black_rank, white_rank, prev[x]])
+                } else {
+                    Neighbors([white_file, left, white_rank, black_rank, prev[x]])
+                };
+                let bank = if winner.is_some() {
+                    usize::from(dx != 0 && prev[x + 1] != 0)
+                        + 2 * usize::from(!x.is_multiple_of(8) && current[x] != 0)
+                } else {
+                    0
+                };
+                let v = visit(i, n, bank * KEYS + n.key())?;
                 current[x + 1] = v;
                 left = v;
                 columns[x] = v;
@@ -146,43 +175,31 @@ pub(crate) struct Distances {
 
 impl Distances {
     pub fn load(data: &[u8], count: usize) -> io::Result<Self> {
-        let (directory, mut header) = Directory::load(data, count, KEYS + 256 * 512)?;
+        let (directory, mut header) = Directory::load(data, count, LOCAL_KEYS + 256 * 512)?;
         if directory
             .tags(0, count)
             .any(|(tag, nonempty)| (tag >= SPLIT) != nonempty)
         {
             return Err(invalid());
         }
-        let model = header.get(KEYS..).ok_or_else(invalid)?;
+        let n = if header.len() >= LOCAL_KEYS {
+            LOCAL_KEYS
+        } else {
+            KEYS
+        };
+        let model = header.get(n..).ok_or_else(invalid)?;
         let count = model.len() / 512;
-        if count == 0 || count > 256 || header[..KEYS].iter().any(|&v| v as usize >= count) {
+        if count == 0 || count > 256 || header[..n].iter().any(|&v| v as usize >= count) {
             return Err(invalid());
         }
         let models = Models::load(model, count)?;
-        header.truncate(KEYS);
+        header.truncate(n);
         header.shrink_to_fit();
         Ok(Self {
             directory,
             keys: header,
             models,
         })
-    }
-}
-
-// Transpose the two king coordinates by exchanging square blocks
-// of 32, 16, ..., 1 bits. Dense losses are common in won endings.
-fn transpose_plane(rows: &mut Plane) {
-    let mut mask = u32::MAX as u64;
-    for shift in [32, 16, 8, 4, 2, 1] {
-        for pair in rows.chunks_exact_mut(2 * shift) {
-            let (a, b) = pair.split_at_mut(shift);
-            for (x, y) in a.iter_mut().zip(b) {
-                let swap = ((*x >> shift) ^ *y) & mask;
-                *x ^= swap << shift;
-                *y ^= swap;
-            }
-        }
-        mask ^= mask << (shift / 2);
     }
 }
 
@@ -203,7 +220,7 @@ where
     let pieces = extra.into_iter().collect::<Bitboard>();
     let mut out = *raw;
     if transpose {
-        transpose_plane(&mut out);
+        super::orient(&mut out, 1);
     }
     let black = packet % 2 == 1;
     for wk in Square::ALL {
@@ -328,8 +345,9 @@ impl Entry {
             } else {
                 64
             };
-            walk(&self.rows[..end], count, part, |j, n| {
-                let v = n.recover(decoder.read(dist.keys[n.key()]))?;
+            let winner = winner(dist.keys.len(), key);
+            walk(&self.rows[..end], count, part, winner, |j, n, k| {
+                let v = n.recover(decoder.read(dist.keys[k]))?;
                 self.values[j] = v;
                 Some(v)
             })?;
@@ -396,6 +414,49 @@ mod tests {
     use crate::format::packet::{PACKED, SYMBOLS};
     use shakmaty::{CastlingMode, Chess, Role::*, Setup};
 
+    #[cfg(feature = "encode")]
+    #[test]
+    fn both_predictors_recover_losing_distances_on_both_turns() {
+        use crate::{compression::Encoding, format};
+
+        // Irregular holes exercise the two file axes and all four key banks.
+        let values: Vec<_> = (0..2 * SIDE)
+            .map(|i| {
+                if i % 3 == 0 {
+                    0
+                } else {
+                    1 + 2 * ((i / 15 + i % 7) % 101) as u8
+                }
+            })
+            .collect();
+        let masks: [Plane; 2] = std::array::from_fn(|side| {
+            let mut rows = [0; 64];
+            for i in 0..SIDE {
+                if values[side * SIDE + i] != 0 {
+                    rows[i / 64] |= 1 << (i % 64);
+                }
+            }
+            rows
+        });
+        for (name, keys) in [("KRPvKR", KEYS), ("KRPvKQ", LOCAL_KEYS)] {
+            let mat = Material::<3>::classes()
+                .into_iter()
+                .find(|m| m.name() == name)
+                .unwrap();
+            let records = Encoding::select(mat)
+                .encode(mat, &values, &[0; 128])
+                .unwrap();
+            let payload = &records[format::records(&records).nth(1).unwrap().unwrap().payload];
+            let distances = Distances::load(payload, 2).unwrap();
+            assert_eq!(distances.keys.len(), keys);
+            let mut cache = Cache::default();
+            for (i, &v) in values.iter().enumerate() {
+                let actual = cache.lookup(&distances, payload, mat, i, || Some(masks[i / SIDE]));
+                assert_eq!(actual, (v != 0).then_some(v / 2), "{name} index {i}");
+            }
+        }
+    }
+
     #[test]
     fn distances_round_trip_through_neighbors() {
         for n in [
@@ -422,7 +483,7 @@ mod tests {
             let count = tiles(tag);
             let mut visited = [0; 64];
             for part in 0..count {
-                walk(&rows, count, part, |i, n| {
+                walk(&rows, count, part, None, |i, n, _| {
                     assert_eq!(tile_of(i, count), part);
                     let bit = 1 << (i % 64);
                     assert_eq!(visited[i / 64] & bit, 0);
