@@ -130,10 +130,10 @@ pub(super) fn summary(games: &[&Game], reference: &[&Game], verbose: bool, cardi
     }
 }
 
-// A control variate for timed screens only. Until the first relevant
-// lookup the arms must have the same policy. Thus the previous move's
-// prediction has the same expectation in each arm. If the table was never
-// consulted, the whole game precedes treatment and contributes zero.
+// A control variate for timed screens. Assume the two arms have the
+// same policy until the changed probe or piece-count threshold. Under
+// that assumption the forecast cancels in expectation across colors,
+// and games ending before that point contribute zero.
 fn residual(g: &Game) -> f64 {
     g.prior.map_or(0., |p| g.points as f64 - 1. - p)
 }
@@ -167,7 +167,7 @@ fn adjusted(games: &[&Game], reference: &[&Game], source_pairs: usize) -> (f64, 
     (estimate, width.filter(|&w| w > 0.0))
 }
 
-pub(super) fn screen(games: &[&Game], reference: &[&Game], source_pairs: usize) {
+pub(super) fn screen(games: &[&Game], reference: &[&Game], source_pairs: usize, trigger: &str) {
     let (estimate, width) = adjusted(games, reference, source_pairs);
     let ci = if let Some(width) = width {
         format!(
@@ -180,7 +180,7 @@ pub(super) fn screen(games: &[&Game], reference: &[&Game], source_pairs: usize) 
     };
     let exposed = games.iter().filter(|g| g.prior.is_some()).count();
     println!(
-        "Screen only | {exposed}/{} games reached a changed probe | adjusted delta {estimate:+.3} Elo over {source_pairs} source pairs | {ci}",
+        "Screen only | {exposed}/{} games {trigger} | adjusted delta {estimate:+.3} Elo over {source_pairs} source pairs | {ci}",
         games.len()
     );
 }

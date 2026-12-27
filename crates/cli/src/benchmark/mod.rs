@@ -6,6 +6,7 @@ use crate::positions::material;
 use cache::{Cache, Index, Settings};
 
 mod engine;
+mod forecast;
 mod game;
 mod openings;
 #[cfg(test)]
@@ -56,6 +57,9 @@ Run mise run benchmark-setup once to get started.
   --engine FILE   Stockfish binary (default stockfish/src/stockfish).
   --tables FILE   Candidate tablebase.
   --baseline-tables FILE  Compare against an earlier version.
+  --forecast      With --baseline-tables, add a post-match estimate using
+                  the first playable position with at most seven pieces.
+                  Assume no earlier effect. Use without --coverage.
   --log FILE      Write each replayed candidate game to TSV.
   --verbose       Include probe counts, timing, nodes and pair histogram.
 
@@ -187,6 +191,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     let started = Instant::now();
     let mut jobs = thread::available_parallelism().map_or(1, usize::from);
     let mut binary = default_binary();
+    let mut forecast = false;
     let (mut table, mut baseline, mut log) = (path, None, None);
     let (mut count, mut verbose, mut coverage, mut captures_only) = (false, false, false, false);
     let (mut changed, mut against, mut save) = (None, None, None);
@@ -211,6 +216,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             "--against" => against = Some(value()?),
             "--changed" => changed = Some(value()?),
             "--coverage" => coverage = true,
+            "--forecast" => forecast = true,
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
@@ -224,6 +230,9 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     }
     if baseline.is_some() && (against.is_some() || save.is_some()) {
         return Err("saved comparisons always use raw Stockfish as opponent".into());
+    }
+    if forecast && (baseline.is_none() || coverage || count) {
+        return Err("--forecast requires --baseline-tables without --coverage or --count".into());
     }
     if count && (save.is_some() || log.is_some()) {
         return Err("--count does not write games".into());
@@ -442,6 +451,15 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     {
         return Err("incumbent snapshot changed during run".into());
     }
+    let prior = old.map(|c| c.games).unwrap_or_default();
+    let mut games: Vec<Game> = games
+        .into_iter()
+        .enumerate()
+        .map(|(i, g)| g.unwrap_or_else(|| prior[i].clone()))
+        .collect();
+    if forecast && let Some(base) = &baseline {
+        forecast::apply(&binary, base, jobs, &mut games)?;
+    }
     if cache::hash(&table)? != database
         || baseline.as_deref().map(cache::hash).transpose()? != control_hash
         || cache::hash(&binary)? != engine
@@ -449,12 +467,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     {
         return Err("benchmark inputs changed during run".into());
     }
-    let prior = old.map(|c| c.games).unwrap_or_default();
-    let games: Vec<Game> = games
-        .into_iter()
-        .enumerate()
-        .map(|(i, g)| g.unwrap_or_else(|| prior[i].clone()))
-        .collect();
     let actual: Vec<_> = work.iter().map(|&i| &games[i]).collect();
     let reference: Vec<_> = fresh.iter().flatten().collect();
     if let Some(keys) = keys {
@@ -467,8 +479,15 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     }
     println!("Scored {} color-reversed pairs", actual.len() / 2);
     stats::summary(&actual, &reference, verbose, cardinality);
-    if runner.watch.is_some() {
-        stats::screen(&actual, &reference, pairs);
+    if forecast {
+        stats::screen(
+            &actual,
+            &reference,
+            pairs,
+            "reached ≤7 pieces (assumes no earlier effect)",
+        );
+    } else if runner.watch.is_some() {
+        stats::screen(&actual, &reference, pairs, "reached a changed probe");
     }
     println!(
         "Database {bytes} bytes | elapsed {:.2}s",

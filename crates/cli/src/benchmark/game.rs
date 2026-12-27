@@ -9,7 +9,7 @@ pub(super) struct Game {
     pub(super) flagged: Option<usize>,
     pub(super) points: usize, // half-points for the assisted side
     #[serde(skip)]
-    pub(super) prior: Option<f64>, // assisted expectation in [-1, 1] before the first relevant probe
+    pub(super) prior: Option<f64>, // assisted expectation in [-1, 1] at the selected trigger
     pub(super) termination: String,
     pub(super) history: String,
     pub(super) hits: u64,
