@@ -8,7 +8,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-use tablebase_probe::{Tablebase, material_name};
+use tablebase_probe::{Tablebase, format, material_name};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +38,8 @@ pub struct Cache {
     pub engine: String,
     pub book: String,
     pub database: String,
+    #[serde(default)]
+    pub layers: usize,
     #[serde(default)]
     pub baseline: Option<String>,
     #[serde(default)]
@@ -70,6 +72,15 @@ pub fn hash(path: &Path) -> Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
+/// Bind saved matches and checkpoints to all of the bytes used for play.
+pub fn archive_hash(path: &Path) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    for part in format::files(path) {
+        h.update_reader(File::open(part)?)?;
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
 pub fn payloads(tb: &Tablebase) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     tb.visit_payloads(|name, wdl, dtz| {
@@ -95,7 +106,10 @@ impl Cache {
             return Err("incompatible or damaged cache, rebuild with --save".into());
         }
         let c: Self = serde_json::from_slice(data)?;
-        if c.games.len() != 2 * c.settings.pairs || c.games.iter().any(|g| g.points > 2) {
+        if c.layers > format::LAYERS.len()
+            || c.games.len() != 2 * c.settings.pairs
+            || c.games.iter().any(|g| g.points > 2)
+        {
             return Err("invalid cache game count or score".into());
         }
         Ok(c)
@@ -114,24 +128,36 @@ impl Cache {
             .map(move |(i, g)| (i + offset, g))
     }
     pub fn snapshot(&self) -> PathBuf {
-        directory().join(format!("{}.wdl", self.database))
+        if self.layers > 1 {
+            directory()
+                .join(&self.database)
+                .join(format::LAYERS[self.layers - 1])
+        } else {
+            directory().join(format!("{}.wdl", self.database))
+        }
     }
     pub fn save(&self, name: &str, table: &Path) -> Result<()> {
         let file = path(name)?;
         fs::create_dir_all(directory())?;
         // Timed comparisons replay both versions. Share identical snapshots.
         let snapshot = self.snapshot();
-        if snapshot.exists() && hash(&snapshot)? != self.database {
-            return Err("corrupt incumbent snapshot".into());
-        }
         if !snapshot.exists() {
-            let tmp = snapshot.with_extension(format!("{}.tmp", std::process::id()));
-            fs::copy(table, &tmp)?;
-            if hash(&tmp)? != self.database {
-                fs::remove_file(tmp)?;
-                return Err("tables changed during benchmark".into());
+            fs::create_dir_all(snapshot.parent().unwrap())?;
+            for (src, dst) in format::files(table).iter().zip(format::files(&snapshot)) {
+                if dst.exists() {
+                    continue;
+                }
+                // Immutable layers are published by rename. Linking them keeps
+                // named benchmark snapshots from duplicating the entire family.
+                if fs::hard_link(src, &dst).is_err() && !dst.exists() {
+                    let tmp = dst.with_extension(format!("{}.tmp", std::process::id()));
+                    fs::copy(src, &tmp)?;
+                    fs::rename(tmp, dst)?;
+                }
             }
-            fs::rename(tmp, &snapshot)?;
+        }
+        if archive_hash(&snapshot)? != self.database {
+            return Err("corrupt snapshot or tables changed during benchmark".into());
         }
         let data = serde_json::to_vec(self)?;
         // Leave no partial final cache if writing runs out of disk space.
@@ -270,6 +296,7 @@ mod tests {
             engine: "engine".into(),
             book: "book".into(),
             database: "hash".into(),
+            layers: 1,
             baseline: None,
             replay: None,
             measured: None,

@@ -21,15 +21,39 @@ use std::{
     },
 };
 
+// Ranges refer to the logical concatenation of record streams. Each payload
+// lives in exactly one map, shared by all Stockfish processes using that tier.
 enum Source {
     Memory(Vec<u8>),
-    Mapped(Mmap),
+    Mapped(Vec<Layer>),
+}
+struct Layer {
+    map: Mmap,
+    start: usize,
+    skip: usize,
+}
+impl Layer {
+    fn data(&self) -> &[u8] {
+        &format::body(&self.map)[self.skip..]
+    }
 }
 impl Source {
-    fn records(&self) -> &[u8] {
+    fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        let (memory, layers): (_, &[Layer]) = match self {
+            Self::Memory(v) => (Some((0, v.as_slice())), &[]),
+            Self::Mapped(m) => (None, m),
+        };
+        memory
+            .into_iter()
+            .chain(layers.iter().map(|l| (l.start, l.data())))
+    }
+    fn bytes(&self, r: &Range<usize>) -> &[u8] {
         match self {
-            Self::Memory(v) => v,
-            Self::Mapped(m) => format::body(m),
+            Self::Memory(v) => &v[r.clone()],
+            Self::Mapped(m) => {
+                let layer = m.iter().rev().find(|l| l.start <= r.start).unwrap();
+                &layer.data()[r.start - layer.start..r.end - layer.start]
+            }
         }
     }
 }
@@ -80,6 +104,7 @@ pub(crate) struct Packets {
 /// All representations share one material directory and one cache namespace.
 pub struct Tablebase {
     source: Source,
+    joined: OnceLock<Vec<u8>>,
     tables: Vec<Option<Table>>,
     max: usize,
     masks: Mutex<packets::Cache>,
@@ -132,11 +157,26 @@ impl Tablebase {
         }
         Self::from_records(records).expect("valid slider tables")
     }
+    /// Contiguous input for legacy solvers. Only materialize it on demand.
     pub fn records(&self) -> &[u8] {
-        self.source.records()
+        match &self.source {
+            Source::Memory(v) => v,
+            Source::Mapped(m) if m.len() == 1 => m[0].data(),
+            Source::Mapped(_) => self.joined.get_or_init(|| {
+                self.source
+                    .chunks()
+                    .map(|(_, b)| b)
+                    .collect::<Vec<_>>()
+                    .concat()
+            }),
+        }
+    }
+    /// Iterate over the individual streams without copying their payloads.
+    pub fn streams(&self) -> impl Iterator<Item = &[u8]> {
+        self.source.chunks().map(|(_, b)| b)
     }
     pub(crate) fn bytes(&self, range: &Range<usize>) -> &[u8] {
-        &self.records()[range.clone()]
+        self.source.bytes(range)
     }
     /// Load an in-memory sequence of records produced by the generator.
     pub fn from_records(records: Vec<u8>) -> io::Result<Self> {
@@ -144,28 +184,46 @@ impl Tablebase {
     }
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let mut out = Writer::new(File::create_new(path)?)?;
-        out.append(self.records())?;
+        for data in self.streams() {
+            out.append(data)?;
+        }
         out.finish()
     }
     /// Replace archives by atomic rename. Never modify a mapped file in place.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
-        let f = File::open(path)?;
-        if f.metadata()?.len() < OVERHEAD as u64 {
-            return Err(invalid());
+        let mut layers = Vec::new();
+        let mut start = 0;
+        let mut parent = None;
+        for file in format::files(path.as_ref()) {
+            let f = File::open(&file)?;
+            if f.metadata()?.len() < OVERHEAD as u64 {
+                return Err(invalid());
+            }
+            // SAFETY: layers are immutable and replaced by rename, never modified in place.
+            let map = unsafe { Mmap::map(&f)? };
+            let (skip, digest) = format::layer(&map, parent)?;
+            parent = Some(digest);
+            let layer = Layer { map, start, skip };
+            start += layer.data().len();
+            layers.push(layer);
         }
-        // SAFETY: the database is immutable for the lifetime of its readers.
-        let data = unsafe { Mmap::map(&f)? };
-        format::validate(&data)?;
-        Self::parse(Source::Mapped(data))
+        Self::parse(Source::Mapped(layers))
     }
 
     fn parse(source: Source) -> io::Result<Self> {
-        let data = source.records();
         let mut tables: Vec<Option<Table>> = (0..format::first_key(4)).map(|_| None).collect();
         let pairs = Material::<2>::classes();
         let triples = Material::<3>::classes();
         let mut max = 3;
-        for record in format::records(data) {
+        for record in source.chunks().flat_map(|(offset, data)| {
+            format::records(data).map(move |r| {
+                r.map(|mut r| {
+                    r.payload.start += offset;
+                    r.payload.end += offset;
+                    r
+                })
+            })
+        }) {
             let format::Record {
                 key,
                 kind,
@@ -174,7 +232,7 @@ impl Tablebase {
             } = record?;
             let pos = range.start;
             let len = range.len();
-            let payload = &data[range.clone()];
+            let payload = source.bytes(&range);
             if key >= tables.len() && kind == Slices && key < format::first_key(5) {
                 tables.resize_with(key + 1, || None);
             }
@@ -294,6 +352,7 @@ impl Tablebase {
         }
         Ok(Self {
             source,
+            joined: OnceLock::new(),
             tables,
             max,
             masks: Mutex::new(packets::Cache::new()),

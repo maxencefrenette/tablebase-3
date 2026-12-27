@@ -41,7 +41,7 @@ impl Target {
         }
     }
 
-    fn key(self) -> usize {
+    pub fn key(self) -> usize {
         match self {
             Self::Slider(m) => m.key(),
             Self::Pair(m) => m.key(),
@@ -50,7 +50,7 @@ impl Target {
         }
     }
 
-    fn name(self) -> String {
+    pub fn name(self) -> String {
         match self {
             Self::Slider(m) => m.name(),
             Self::Pair(m) => m.name(),
@@ -59,7 +59,7 @@ impl Target {
         }
     }
 
-    fn plan(self, order: &mut Vec<Self>) {
+    pub fn plan(self, order: &mut Vec<Self>) {
         if order.contains(&self) {
             return;
         }
@@ -130,14 +130,14 @@ impl Target {
         for dep in order {
             if tb.has_dtz(dep.key()).is_none() {
                 let section = dep.build(&tb, Codec::Auto)?;
-                let mut records = tb.records().to_vec();
+                let mut records = tb.streams().collect::<Vec<_>>().concat();
                 records.extend(section);
                 tb = Tablebase::from_records(records)?;
             }
         }
         let section = self.build(&tb, codec)?;
         let mut writer = format::Writer::new(File::create_new(out)?)?;
-        writer.replace(tb.records(), self.key(), &section)?;
+        writer.replace(tb.streams(), self.key(), &section)?;
         writer.finish()?;
         if out.metadata()?.len() >= budget {
             return Err(io::Error::other("generated tables would reach 1 GB"));
@@ -169,15 +169,17 @@ impl Target {
             // checks each decoded packet against the fresh solve.
             let expected = self.build(tb, Codec::Auto)?;
             let mut rest = expected.as_slice();
-            for r in format::records(tb.records()) {
-                let r = r?;
-                if r.key == self.key() {
-                    rest = rest.strip_prefix(&tb.records()[r.whole]).ok_or_else(|| {
-                        io::Error::other(format!(
-                            "{} differs from regenerated records",
-                            self.name()
-                        ))
-                    })?;
+            for stream in tb.streams() {
+                for r in format::records(stream) {
+                    let r = r?;
+                    if r.key == self.key() {
+                        rest = rest.strip_prefix(&stream[r.whole]).ok_or_else(|| {
+                            io::Error::other(format!(
+                                "{} differs from regenerated records",
+                                self.name()
+                            ))
+                        })?;
+                    }
                 }
             }
             if !rest.is_empty() {

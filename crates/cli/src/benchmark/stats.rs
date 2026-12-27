@@ -1,7 +1,7 @@
 //! Score both colors together and bootstrap paired differences by opening.
 use super::Game;
 use fastrand::Rng;
-fn elo(score: f64) -> f64 {
+pub(super) fn elo(score: f64) -> f64 {
     400.0 * (score / (1.0 - score)).log10()
 }
 

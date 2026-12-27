@@ -1,4 +1,4 @@
-//! Flat archive of independent material records. The material key includes
+//! A flat archive and its optional incremental layers. The material key includes
 //! arity. Record headers contain three little-endian u32s (key, kind, size).
 //! The archive ends with a digest covering the headers and payloads.
 use std::{
@@ -6,6 +6,32 @@ use std::{
     ops::Range,
 };
 pub(crate) mod packet;
+/// A tier is a prefix of these files. Other filenames are standalone archives.
+pub const LAYERS: [&str; 3] = ["small.wdl", "medium.wdl", "large.wdl"];
+pub const LIMIT: u64 = 1_000_000_000;
+
+/// The two extension filenames are reserved. Their records depend on every
+/// earlier layer, identified by a chain of BLAKE3 digests.
+pub fn files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    match LAYERS
+        .iter()
+        .position(|name| path.file_name() == Some(name.as_ref()))
+    {
+        Some(i) => LAYERS[..=i]
+            .iter()
+            .map(|s| path.with_file_name(s))
+            .collect(),
+        None => vec![path.to_owned()],
+    }
+}
+
+pub fn size(path: &std::path::Path) -> io::Result<u64> {
+    files(path)
+        .iter()
+        .try_fold(0, |n, p| Ok(n + p.metadata()?.len()))
+}
+
+const EXTENSION: &[u8; 8] = b"TB3PLUS1";
 const MAGIC: &[u8; 8] = b"TBCLASS1";
 /// Version 1. Changing a discriminant or a material key requires a new magic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +67,7 @@ pub(crate) const fn first_key(extras: usize) -> usize {
 }
 const HEADER: usize = 12;
 pub const OVERHEAD: usize = MAGIC.len() + blake3::OUT_LEN;
+pub const LAYER_OVERHEAD: usize = OVERHEAD + blake3::OUT_LEN;
 
 pub(crate) fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid material archive")
@@ -59,20 +86,40 @@ impl<W: Write> Writer<W> {
             hash: blake3::Hasher::new(),
         })
     }
+    /// Start an incremental layer bound to the preceding layer's digest.
+    pub fn extend(mut out: W, parent: blake3::Hash) -> io::Result<Self> {
+        out.write_all(EXTENSION)?;
+        let mut writer = Self {
+            out,
+            hash: blake3::Hasher::new(),
+        };
+        writer.append(parent.as_bytes())?;
+        Ok(writer)
+    }
+    pub fn digest(&self) -> blake3::Hash {
+        self.hash.finalize()
+    }
     pub fn append(&mut self, records: &[u8]) -> io::Result<()> {
         self.hash.update(records);
         self.out.write_all(records)
     }
     /// Copy unrelated records verbatim. A class may have separate WDL
     /// and DTZ records, or switch to a single combined record.
-    pub fn replace(&mut self, data: &[u8], key: usize, replacement: &[u8]) -> io::Result<()> {
+    pub fn replace<'a>(
+        &mut self,
+        streams: impl IntoIterator<Item = &'a [u8]>,
+        key: usize,
+        replacement: &[u8],
+    ) -> io::Result<()> {
         let mut pending = Some(replacement);
-        for r in records(data) {
-            let r = r?;
-            if r.key != key {
-                self.append(&data[r.whole])?;
-            } else if let Some(section) = pending.take() {
-                self.append(section)?;
+        for data in streams {
+            for r in records(data) {
+                let r = r?;
+                if r.key != key {
+                    self.append(&data[r.whole])?;
+                } else if let Some(section) = pending.take() {
+                    self.append(section)?;
+                }
             }
         }
         if let Some(section) = pending {
@@ -106,6 +153,30 @@ pub fn record(key: usize, kind: Kind, payload: &[u8]) -> Vec<u8> {
 
 pub(crate) fn body(data: &[u8]) -> &[u8] {
     &data[MAGIC.len()..data.len() - blake3::OUT_LEN]
+}
+
+pub(crate) fn layer(
+    data: &[u8],
+    parent: Option<blake3::Hash>,
+) -> io::Result<(usize, blake3::Hash)> {
+    if let Some(prev) = parent {
+        if data.len() < LAYER_OVERHEAD
+            || !data.starts_with(EXTENSION)
+            || !body(data).starts_with(prev.as_bytes())
+            || blake3::hash(body(data)).as_bytes() != &data[data.len() - blake3::OUT_LEN..]
+        {
+            return Err(io::Error::other(
+                "invalid incremental layer or mismatched parent",
+            ));
+        }
+    } else {
+        validate(data)?;
+    }
+    let skip = if parent.is_some() { blake3::OUT_LEN } else { 0 };
+    Ok((
+        skip,
+        blake3::Hash::from_bytes(data[data.len() - blake3::OUT_LEN..].try_into().unwrap()),
+    ))
 }
 
 pub(crate) fn validate(data: &[u8]) -> io::Result<()> {
@@ -163,15 +234,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incremental_layers_bind_the_entire_prefix() -> io::Result<()> {
+        let mut out = Vec::new();
+        let mut w = Writer::new(&mut out)?;
+        w.append(b"small")?;
+        w.finish()?;
+        let (_, small) = layer(&out, None)?;
+        let mut parent = small;
+        for extra in [b"medium".as_slice(), b"large"] {
+            out.clear();
+            let mut w = Writer::extend(&mut out, parent)?;
+            w.append(extra)?;
+            let next = w.digest();
+            w.finish()?;
+            let (skip, hash) = layer(&out, Some(parent))?;
+            assert_eq!(&body(&out)[skip..], extra);
+            assert_eq!(next, hash);
+            assert!(layer(&out, None).is_err());
+            assert!(layer(&out, Some(blake3::hash(b"wrong"))).is_err());
+            assert!(layer(&out[..out.len() - 1], Some(parent)).is_err());
+            out[40] ^= 1;
+            assert!(layer(&out, Some(parent)).is_err());
+            parent = hash;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replacement_keeps_unrelated_records_and_updates_digest() {
         let first = record(12, Kind::Outcomes, b"wdl");
         let second = record(13, Kind::Dense, b"unchanged");
         let last = record(12, Kind::Distances, b"dtz");
-        let data = [first, second.clone(), last].concat();
+        let data = [first.as_slice(), second.as_slice(), last.as_slice()];
         let mut archive = Vec::new();
         let mut w = Writer::new(&mut archive).unwrap();
         let replacement = record(12, Kind::Dense, b"new");
-        w.replace(&data, 12, &replacement).unwrap();
+        w.replace(data, 12, &replacement).unwrap();
         w.finish().unwrap();
         validate(&archive).unwrap();
         assert_eq!(body(&archive), [replacement, second].concat());

@@ -10,7 +10,7 @@ use tablebase_probe::Tablebase;
 
 const HELP: &str =
     "usage: tablebase-3 benchmark-speed [--trace stockfish | --random] [--table NAME]
-       [--dtz] [--tables FILE] [--baseline-tables FILE] [--probes N]
+       [--dtz] [--tier NAME | --tables FILE] [--baseline-tables FILE] [--probes N]
 Default: capture ordered Stockfish calls from up to eight book games, or 128
 sampled roots with --table. Searches use 10 ms per move. --probes caps the
 trace at N calls (default one million). Replay the same calls on both readers.

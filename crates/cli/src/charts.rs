@@ -1,12 +1,19 @@
 //! Estimate WDL coverage without walking the archive's position space.
-use crate::{Result, workspace_root};
+use crate::{Result, tiers::NAMES, workspace_root};
+
 use shakmaty::{CastlingMode, Chess, Color, Piece, Role::Pawn, Setup, Square};
-use std::{fmt::Write, fs, path::Path};
-use tablebase_probe::{Tablebase, material::Material};
+use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
+use tablebase_probe::{Tablebase, format, material::Material};
+
+mod frontier;
+pub use frontier::render as frontier;
+
+// Three stops of Viridis, shared with the storage / Elo plot.
+const COLORS: [&str; 3] = ["#440154", "#21918c", "#fde725"];
 
 #[derive(Default, Clone, Copy)]
 struct Coverage {
-    covered: f64,
+    covered: [f64; 3],
     total: f64,
 }
 
@@ -53,7 +60,7 @@ fn trial(rng: &mut fastrand::Rng, pieces: &[Piece]) -> Option<Chess> {
     setup.position(CastlingMode::Standard).ok()
 }
 
-fn estimate<const N: usize>(tb: &Tablebase) -> Coverage {
+fn estimate<const N: usize>(tb: &Tablebase, layers: &BTreeMap<usize, usize>) -> Coverage {
     let mut result = Coverage::default();
     for m in Material::<N>::classes() {
         let loaded = tb.has_dtz(m.key()).is_some(); // includes WDL-only tables
@@ -77,7 +84,11 @@ fn estimate<const N: usize>(tb: &Tablebase) -> Coverage {
         }
         let weight = placements(m) as f64;
         result.total += weight * f64::from(valid) / f64::from(BASE);
-        result.covered += weight * f64::from(known) / f64::from(samples);
+        // A record occurs once. Rules need no record and belong to the base.
+        let first = layers.get(&m.key()).copied().unwrap_or_default();
+        for count in &mut result.covered[first..] {
+            *count += weight * f64::from(known) / f64::from(samples);
+        }
     }
     result
 }
@@ -98,7 +109,7 @@ fn compact(n: f64) -> String {
     format!("{n:.0}")
 }
 
-fn chart(data: &[Coverage], relative: bool) -> String {
+fn chart(data: &[Coverage], relative: bool, layers: usize) -> String {
     let (title, scale) = if relative {
         ("Share of positions", "Percent covered")
     } else {
@@ -107,11 +118,17 @@ fn chart(data: &[Coverage], relative: bool) -> String {
     let mut svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 340" width="480" height="340" role="img">
 <title>{title} by piece count · {scale}</title>
-<rect width="480" height="340" rx="14" fill="#f7f9fc"/>
-<g font-family="system-ui, sans-serif" fill="#172d43">
-<text x="22" y="33" font-size="20" font-weight="700">{title}</text>
+<rect width="480" height="340" fill="white"/>
+<g font-family="system-ui, sans-serif" fill="#171717">
+<text x="22" y="33" font-family="Georgia, serif" font-size="23">{title}</text>
 "##
     );
+    if layers > 1 {
+        for i in 0..layers {
+            let x = 61 + 116 * i;
+            writeln!(svg,r#"<rect x="{x}" y="48" width="18" height="12" fill="{}"/><text x="{}" y="59" font-size="14">{}</text>"#,COLORS[i],x+25,NAMES[i]).unwrap();
+        }
+    }
     let log_labels = ["100K", "1M", "10M", "100M", "1B", "10B", "100B", "1T"];
     let labels = if relative {
         &["0%", "20%", "40%", "60%", "80%", "100%"][..]
@@ -121,25 +138,28 @@ fn chart(data: &[Coverage], relative: bool) -> String {
     let ticks = labels.len() - 1;
     for (i, label) in labels.iter().enumerate() {
         let y = 292. - 210. * i as f64 / ticks as f64;
-        writeln!(svg,r##"<path d="M60 {y}H458" stroke="#d4dfea"/><text x="51" y="{}" text-anchor="end" font-size="13">{label}</text>"##,y+4.).unwrap();
+        writeln!(svg,r##"<path d="M60 {y}H458" stroke="#cbcbcb"/><text x="51" y="{}" text-anchor="end" font-size="13">{label}</text>"##,y+4.).unwrap();
     }
     for (i, c) in data.iter().enumerate() {
-        let ratio = c.covered / c.total;
-        let height = if relative {
-            210. * ratio
-        } else if c.covered > 0. {
-            ((c.covered.log10() - 5.) * 30.).max(0.)
-        } else {
-            0.
-        };
         let x = 100 + 80 * i;
-        let y = 292. - height;
+        let mut bottom = 292.;
+        // Transform cumulative endpoints, not the individual increments.
+        for (tier, &count) in c.covered[..layers].iter().enumerate() {
+            let y = if relative {
+                292. - 210. * count / c.total
+            } else {
+                292. - (count.max(100_000.).log10() - 5.) * 30.
+            };
+            let height = bottom - y;
+            if height > 0. {
+                let label = if layers == 1 { "total" } else { NAMES[tier] };
+                writeln!(svg,r#"<rect x="{}" y="{y:.3}" width="48" height="{height:.3}" fill="{}"><title>{label} · {} cumulative ({:.3}%)</title></rect>"#,x-24,COLORS[tier],compact(count),100.*count/c.total).unwrap();
+            }
+            bottom = y;
+        }
         writeln!(
             svg,
-            r##"<g text-anchor="middle" font-size="14">
-<rect x="{}" y="{y:.2}" width="48" height="{height:.2}" rx="3" fill="#1f77b4"/>
-<text x="{x}" y="319">{}-man</text></g>"##,
-            x - 24,
+            r#"<text x="{x}" y="319" text-anchor="middle" font-size="14">{}-man</text>"#,
             i + 3
         )
         .unwrap();
@@ -154,7 +174,7 @@ fn chart(data: &[Coverage], relative: bool) -> String {
 }
 
 pub fn run(args: &[String], default: &Path) -> Result<()> {
-    const HELP: &str = "Usage: tablebase-3 coverage-charts [--tables FILE]\nWrite estimated WDL coverage to docs/coverage-{absolute,relative}.svg.";
+    const HELP: &str = "Usage: tablebase-3 coverage-charts [--tier NAME | --tables FILE]\nWrite estimated WDL coverage to docs/coverage-{absolute,relative}.svg.";
     let path = match args {
         [] => default,
         [opt, file] if opt == "--tables" => Path::new(file),
@@ -165,27 +185,37 @@ pub fn run(args: &[String], default: &Path) -> Result<()> {
         _ => return Err(HELP.into()),
     };
     let tb = Tablebase::load(path)?;
+    let mut layers = BTreeMap::new();
+    for (i, stream) in tb.streams().enumerate() {
+        for record in format::records(stream) {
+            layers.entry(record?.key).or_insert(i);
+        }
+    }
+    let n = tb.streams().count();
     let data = [
-        estimate::<1>(&tb),
-        estimate::<2>(&tb),
-        estimate::<3>(&tb),
-        estimate::<4>(&tb),
+        estimate::<1>(&tb, &layers),
+        estimate::<2>(&tb, &layers),
+        estimate::<3>(&tb, &layers),
+        estimate::<4>(&tb, &layers),
     ];
     for (i, c) in data.iter().enumerate() {
-        println!(
-            "{}-man  ≈ {} / {}  ({:.3}%)",
-            i + 3,
-            compact(c.covered),
-            compact(c.total),
-            100. * c.covered / c.total
-        );
+        print!("{}-man ≈ {} total", i + 3, compact(c.total));
+        for (&count, name) in c.covered[..n].iter().zip(NAMES) {
+            print!(
+                " | {} {} ({:.3}%)",
+                if n == 1 { "covered" } else { name },
+                compact(count),
+                100. * count / c.total
+            );
+        }
+        println!();
     }
     let dir = workspace_root().join("docs");
     fs::create_dir_all(&dir)?;
     for (name, relative) in [("absolute", false), ("relative", true)] {
         fs::write(
             dir.join(format!("coverage-{name}.svg")),
-            chart(&data, relative),
+            chart(&data, relative, n),
         )?;
     }
     Ok(())
@@ -234,13 +264,13 @@ mod tests {
     #[test]
     fn three_man_archive_includes_rules_and_no_larger_classes() {
         let tb = Tablebase::from_sliders(&[0; tablebase_probe::BYTES], None);
-        let three = estimate::<1>(&tb);
-        let four = estimate::<2>(&tb);
+        let three = estimate::<1>(&tb, &BTreeMap::new());
+        let four = estimate::<2>(&tb, &BTreeMap::new());
         assert!(three.total > 0.);
-        assert_eq!(three.covered, three.total);
-        assert_eq!(four.covered, 0.);
+        assert_eq!(three.covered, [three.total; 3]);
+        assert_eq!(four.covered, [0.; 3]);
         for relative in [false, true] {
-            let svg = chart(&[three, four], relative);
+            let svg = chart(&[three, four], relative, 1);
             assert!(!svg.contains("NaN") && !svg.contains("inf"));
         }
     }

@@ -44,7 +44,7 @@ fn names<const N: usize>(map: &mut BTreeMap<usize, String>) {
         map.insert(m.key(), m.name());
     }
 }
-fn read(path: &Path) -> Result<Sizes> {
+fn read(path: &Path) -> Result<(Sizes, usize)> {
     let tb = Tablebase::load(path)?;
     let mut keys = BTreeMap::new();
     names::<1>(&mut keys);
@@ -55,39 +55,40 @@ fn read(path: &Path) -> Result<Sizes> {
     tb.visit_payloads(|name, _, _| {
         sizes.entry(name.to_owned()).or_default();
     });
-    for r in format::records(tb.records()) {
-        let r = r?;
-        let name = keys.get(&r.key).ok_or("unknown archive key")?;
-        let row = sizes.get_mut(name).ok_or("unexpected material")?;
-        let n = r.payload.len();
-        row.headers += r.whole.len() - n;
-        match r.kind {
-            Kind::Distances => row.dtz = n,
-            kind => {
-                row.codec = Some(kind);
-                row.wdl = n;
-                if kind == Kind::Slider {
-                    row.wdl = tablebase_probe::BYTES / 2;
-                    row.dtz = n - row.wdl;
+    for stream in tb.streams() {
+        for r in format::records(stream) {
+            let r = r?;
+            let name = keys.get(&r.key).ok_or("unknown archive key")?;
+            let row = sizes.get_mut(name).ok_or("unexpected material")?;
+            let n = r.payload.len();
+            row.headers += r.whole.len() - n;
+            match r.kind {
+                Kind::Distances => row.dtz = n,
+                kind => {
+                    row.codec = Some(kind);
+                    row.wdl = n;
+                    if kind == Kind::Slider {
+                        row.wdl = tablebase_probe::BYTES / 2;
+                        row.dtz = n - row.wdl;
+                    }
                 }
             }
-        }
-        if row.codec == Some(Kind::Slices) {
-            row.placements[usize::from(r.kind == Kind::Distances)] =
-                tablebase_probe::compression::slices::placement_count(&tb.records()[r.payload])?;
+            if row.codec == Some(Kind::Slices) {
+                row.placements[usize::from(r.kind == Kind::Distances)] =
+                    tablebase_probe::compression::slices::placement_count(&stream[r.payload])?;
+            }
         }
     }
-    if total(&sizes) != path.metadata()?.len() as usize {
+    let overhead = format::OVERHEAD + (tb.streams().count() - 1) * format::LAYER_OVERHEAD;
+    let bytes = overhead + sizes.values().map(Size::total).sum::<usize>();
+    if bytes as u64 != format::size(path)? {
         return Err("record sizes do not match archive".into());
     }
-    Ok(sizes)
-}
-fn total(s: &Sizes) -> usize {
-    format::OVERHEAD + s.values().map(Size::total).sum::<usize>()
+    Ok((sizes, bytes))
 }
 pub fn run(args: &[String], default: &Path) -> Result<()> {
     const HELP: &str =
-        "usage: tablebase-3 inspect [--tables FILE] [--table NAME] [--compare OLD_FILE]
+        "usage: tablebase-3 inspect [--tier NAME | --tables FILE] [--table NAME] [--compare OLD_FILE]
 Sizes are stored bytes. Total includes record headers. Dense shares one compressed stream.
 Partial coverage counts canonical pawn placements with WDL / DTZ data.";
     let (mut file, mut old, mut filter) = (default, None, None);
@@ -104,11 +105,11 @@ Partial coverage counts canonical pawn placements with WDL / DTZ data.";
             _ => return Err(HELP.into()),
         }
     }
-    let now = read(file)?;
+    let (now, bytes) = read(file)?;
     let before = old.map(read).transpose()?;
     let keys: BTreeSet<_> = now
         .keys()
-        .chain(before.iter().flat_map(|b| b.keys()))
+        .chain(before.iter().flat_map(|(b, _)| b.keys()))
         .collect();
     if filter.as_ref().is_some_and(|f| !keys.contains(f)) {
         return Err("material missing from both archives".into());
@@ -123,7 +124,7 @@ Partial coverage counts canonical pawn placements with WDL / DTZ data.";
         }
         let missing = Size::default();
         let row = now.get(name).unwrap_or(&missing);
-        let delta = before.as_ref().map_or(String::new(), |s| {
+        let delta = before.as_ref().map_or(String::new(), |(s, _)| {
             format!(
                 "{:+11}  ",
                 row.total() as i64 - s.get(name).map_or(0, Size::total) as i64
@@ -151,12 +152,11 @@ Partial coverage counts canonical pawn placements with WDL / DTZ data.";
         );
     }
     println!(
-        "Archive {} bytes including {} bytes of envelope overhead{}",
-        total(&now),
-        format::OVERHEAD,
-        before.as_ref().map_or(String::new(), |b| format!(
+        "Archive {bytes} bytes including {} bytes of envelope overhead{}",
+        bytes - now.values().map(Size::total).sum::<usize>(),
+        before.as_ref().map_or(String::new(), |(_, b)| format!(
             " | delta {:+} bytes",
-            total(&now) as i64 - total(b) as i64
+            bytes as i64 - *b as i64
         ))
     );
     println!("Dense WDL bytes include DTZ. Partial counts are WDL/DTZ pawn placements.");

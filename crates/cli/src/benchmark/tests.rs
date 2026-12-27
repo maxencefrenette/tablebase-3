@@ -2,10 +2,59 @@ use super::*;
 use crate::positions::sample;
 use fastrand::Rng;
 use shakmaty::{CastlingMode, EnPassantMode, Position, fen::Fen};
+// Some UCI tests require an exact four-piece cut-off. Extract just that
+// fixture from the installed family instead of keeping a fourth archive.
+struct FourMan {
+    path: std::path::PathBuf,
+    temporary: bool,
+}
+impl FourMan {
+    fn open() -> Result<Self> {
+        use tablebase_probe::{Tablebase, format, material::Material};
+        let dir = crate::workspace_root().join("data/tablebase");
+        let file = dir.join("4man.wdl");
+        if file.exists() {
+            return Ok(Self {
+                path: file,
+                temporary: false,
+            });
+        }
+        let path = std::env::temp_dir().join(format!("four-{}.wdl", fastrand::u64(..)));
+        let tb = Tablebase::load(crate::installed_archive(&dir))?;
+        let mut writer = format::Writer::new(File::create_new(&path)?)?;
+        let fixture = Self {
+            path,
+            temporary: true,
+        };
+        let keys: BTreeSet<_> = Material::<2>::classes()
+            .into_iter()
+            .map(|m| m.key())
+            .collect();
+        for stream in tb.streams() {
+            for r in format::records(stream) {
+                let r = r?;
+                if r.kind == format::Kind::Slider || keys.contains(&r.key) {
+                    writer.append(&stream[r.whole])?
+                }
+            }
+        }
+        writer.finish()?;
+        Ok(fixture)
+    }
+}
+impl Drop for FourMan {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires mise run benchmark-setup"]
 fn trace_includes_misses_and_resets_between_games() -> Result<()> {
-    let path = crate::workspace_root().join("data/tablebase/4man.wdl");
+    let fixture = FourMan::open()?;
+    let path = fixture.path.clone();
     let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Trace)?;
     let fen = "7k/8/8/8/8/8/p2K4/R5r1 w - - 0 1";
     let pos = fen
@@ -23,9 +72,9 @@ fn trace_includes_misses_and_resets_between_games() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires mise run stockfish and data/tablebase/5man.wdl"]
+#[ignore = "requires Stockfish and the five-piece tables"]
 fn trace_repeats_dependencies_after_cached_answers() -> Result<()> {
-    let path = crate::workspace_root().join("data/tablebase/5man.wdl");
+    let path = crate::installed_archive(&crate::workspace_root().join("data/tablebase"));
     let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Trace)?;
     engine.send("position fen 7k/8/r7/8/8/4K3/1P6/R7 w - - 0 1")?;
     for _ in 0..2 {
@@ -44,7 +93,8 @@ fn trace_repeats_dependencies_after_cached_answers() -> Result<()> {
 fn coverage_cannot_rank_a_forced_capture_above_the_table_limit() -> Result<()> {
     // Kxa2 is forced. Every child of this five-piece root is covered by
     // four pieces, but Stockfish normally searches the root unaided.
-    let path = crate::workspace_root().join("data/tablebase/4man.wdl");
+    let fixture = FourMan::open()?;
+    let path = fixture.path.clone();
     let fen = "8/5pp1/8/8/8/8/r1k5/K7 w - - 0 1";
     let pos = fen
         .parse::<Fen>()?
@@ -66,7 +116,8 @@ fn coverage_cannot_rank_a_forced_capture_above_the_table_limit() -> Result<()> {
 #[test]
 #[ignore = "requires mise run benchmark-setup"]
 fn trace_preserves_search_results() -> Result<()> {
-    let path = crate::workspace_root().join("data/tablebase/4man.wdl");
+    let fixture = FourMan::open()?;
+    let path = fixture.path.clone();
     let starts = select(
         read_book(&crate::workspace_root().join(BOOK), None, false)?,
         42,
@@ -91,15 +142,11 @@ fn trace_preserves_search_results() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires mise run stockfish and data/tablebase/4man.wdl"]
+#[ignore = "requires mise run benchmark-setup"]
 fn probes_agree_with_rust() -> Result<()> {
     use tablebase_probe::{Tablebase, Wdl};
     let dir = crate::workspace_root().join("data/tablebase");
-    let path = if dir.join("5man.wdl").is_file() {
-        dir.join("5man.wdl")
-    } else {
-        dir.join("4man.wdl")
-    };
+    let path = crate::installed_archive(&dir);
     let tb = Tablebase::load(&path)?;
     let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Native)?;
     let mut check = |pos: Chess| -> Result<()> {
@@ -155,9 +202,10 @@ fn probes_agree_with_rust() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires mise run stockfish and data/tablebase/4man.wdl"]
+#[ignore = "requires mise run benchmark-setup"]
 fn probes_inside_search() -> Result<()> {
-    let path = crate::workspace_root().join("data/tablebase/4man.wdl");
+    let fixture = FourMan::open()?;
+    let path = fixture.path.clone();
     let fen = "7k/8/8/8/8/8/p2K4/R5r1 w - - 0 1";
     let pos = fen
         .parse::<Fen>()?

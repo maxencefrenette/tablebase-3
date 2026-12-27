@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 // Call between searches with a NUL-terminated UTF-8 path and a writable limit.
+// Pass the top layer path. medium.wdl also loads its sibling small.wdl;
+// large.wdl loads both. A missing or mismatched parent fails the load.
 // Replaces the process-wide table. Returns its highest piece count (including
 // kings) and writes the maximum piece count to request. Coverage can be
 // partial even within a supported material class. Failure unloads the table

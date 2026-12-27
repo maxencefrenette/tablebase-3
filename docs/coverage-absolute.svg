@@ -1,28 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 340" width="480" height="340" role="img">
 <title>Covered positions by piece count · Logarithmic scale</title>
-<rect width="480" height="340" rx="14" fill="#f7f9fc"/>
-<g font-family="system-ui, sans-serif" fill="#172d43">
-<text x="22" y="33" font-size="20" font-weight="700">Covered positions</text>
-<path d="M60 292H458" stroke="#d4dfea"/><text x="51" y="296" text-anchor="end" font-size="13">100K</text>
-<path d="M60 262H458" stroke="#d4dfea"/><text x="51" y="266" text-anchor="end" font-size="13">1M</text>
-<path d="M60 232H458" stroke="#d4dfea"/><text x="51" y="236" text-anchor="end" font-size="13">10M</text>
-<path d="M60 202H458" stroke="#d4dfea"/><text x="51" y="206" text-anchor="end" font-size="13">100M</text>
-<path d="M60 172H458" stroke="#d4dfea"/><text x="51" y="176" text-anchor="end" font-size="13">1B</text>
-<path d="M60 142H458" stroke="#d4dfea"/><text x="51" y="146" text-anchor="end" font-size="13">10B</text>
-<path d="M60 112H458" stroke="#d4dfea"/><text x="51" y="116" text-anchor="end" font-size="13">100B</text>
-<path d="M60 82H458" stroke="#d4dfea"/><text x="51" y="86" text-anchor="end" font-size="13">1T</text>
-<g text-anchor="middle" font-size="14">
-<rect x="76" y="244.28" width="48" height="47.72" rx="3" fill="#1f77b4"/>
-<text x="100" y="319">3-man</text></g>
-<g text-anchor="middle" font-size="14">
-<rect x="156" y="171.59" width="48" height="120.41" rx="3" fill="#1f77b4"/>
-<text x="180" y="319">4-man</text></g>
-<g text-anchor="middle" font-size="14">
-<rect x="236" y="104.25" width="48" height="187.75" rx="3" fill="#1f77b4"/>
-<text x="260" y="319">5-man</text></g>
-<g text-anchor="middle" font-size="14">
-<rect x="316" y="117.83" width="48" height="174.17" rx="3" fill="#1f77b4"/>
-<text x="340" y="319">6-man</text></g>
+<rect width="480" height="340" fill="white"/>
+<g font-family="system-ui, sans-serif" fill="#171717">
+<text x="22" y="33" font-family="Georgia, serif" font-size="23">Covered positions</text>
+<rect x="61" y="48" width="18" height="12" fill="#440154"/><text x="86" y="59" font-size="14">small</text>
+<rect x="177" y="48" width="18" height="12" fill="#21918c"/><text x="202" y="59" font-size="14">medium</text>
+<rect x="293" y="48" width="18" height="12" fill="#fde725"/><text x="318" y="59" font-size="14">large</text>
+<path d="M60 292H458" stroke="#cbcbcb"/><text x="51" y="296" text-anchor="end" font-size="13">100K</text>
+<path d="M60 262H458" stroke="#cbcbcb"/><text x="51" y="266" text-anchor="end" font-size="13">1M</text>
+<path d="M60 232H458" stroke="#cbcbcb"/><text x="51" y="236" text-anchor="end" font-size="13">10M</text>
+<path d="M60 202H458" stroke="#cbcbcb"/><text x="51" y="206" text-anchor="end" font-size="13">100M</text>
+<path d="M60 172H458" stroke="#cbcbcb"/><text x="51" y="176" text-anchor="end" font-size="13">1B</text>
+<path d="M60 142H458" stroke="#cbcbcb"/><text x="51" y="146" text-anchor="end" font-size="13">10B</text>
+<path d="M60 112H458" stroke="#cbcbcb"/><text x="51" y="116" text-anchor="end" font-size="13">100B</text>
+<path d="M60 82H458" stroke="#cbcbcb"/><text x="51" y="86" text-anchor="end" font-size="13">1T</text>
+<rect x="76" y="244.277" width="48" height="47.723" fill="#440154"><title>small · 3.90M cumulative (100.000%)</title></rect>
+<text x="100" y="319" text-anchor="middle" font-size="14">3-man</text>
+<rect x="156" y="171.587" width="48" height="120.413" fill="#440154"><title>small · 1.03B cumulative (100.000%)</title></rect>
+<text x="180" y="319" text-anchor="middle" font-size="14">4-man</text>
+<rect x="236" y="113.978" width="48" height="178.022" fill="#440154"><title>small · 85.9B cumulative (47.408%)</title></rect>
+<rect x="236" y="104.253" width="48" height="9.724" fill="#21918c"><title>medium · 181B cumulative (100.000%)</title></rect>
+<text x="260" y="319" text-anchor="middle" font-size="14">5-man</text>
+<rect x="316" y="117.830" width="48" height="174.170" fill="#fde725"><title>large · 63.9B cumulative (0.274%)</title></rect>
+<text x="340" y="319" text-anchor="middle" font-size="14">6-man</text>
 <text x="420" y="319" text-anchor="middle" font-size="14">7-men</text>
 </g>
 </svg>

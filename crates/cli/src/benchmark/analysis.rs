@@ -276,7 +276,7 @@ pub(crate) fn run(args: &[String], default: &Path) -> Result<()> {
     } else {
         let c = Cache::load(name.ok_or(HELP)?)?;
         let path = tables.map_or_else(|| c.snapshot(), Path::to_owned);
-        if tables.is_none() && cache::hash(&path)? != c.database {
+        if tables.is_none() && cache::archive_hash(&path)? != c.database {
             return Err("snapshot checksum mismatch".into());
         }
         let games = c.measured_games().collect();

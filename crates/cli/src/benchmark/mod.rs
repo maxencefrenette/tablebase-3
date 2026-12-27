@@ -1,4 +1,5 @@
 //! Paired, color-reversed matches with and without tablebases.
+pub(crate) mod frontier;
 pub(crate) mod queries;
 
 pub(crate) mod analysis;
@@ -35,6 +36,7 @@ use std::{
     thread,
     time::Instant,
 };
+use tablebase_probe::format;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const LOG_HEADER: &str =
     "pair\tassisted\thalfpoints\tend\thits\tfirst_hit_men\tbaseline_us\tassisted_us\tposition";
@@ -62,7 +64,8 @@ Run mise run benchmark-setup once to get started.
   --captures-only Exclude starts requiring promotions to reach NAME.
   --count         Show eligibility without running games.
   --engine FILE   Stockfish binary (default stockfish/src/stockfish).
-  --tables FILE   Candidate tablebase.
+  --tier NAME     Use small, medium or large (default largest installed).
+  --tables FILE   Candidate tablebase instead of --tier.
   --baseline-tables FILE  Compare against an earlier version.
   --forecast      With --baseline-tables, add a post-match estimate using
                   the first playable position with at most seven pieces.
@@ -395,8 +398,8 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         .into());
     }
     let table = table.canonicalize()?;
-    let bytes = table.metadata()?.len();
-    let database = cache::hash(&table)?;
+    let bytes = format::size(&table)?;
+    let database = cache::archive_hash(&table)?;
     // Confirmation runs pay no per-probe tracing overhead unless saving.
     let trace = (save.is_some() && baseline.is_none()) || changed.is_some() || coverage;
     let tb = tablebase_probe::Tablebase::load(&table)?;
@@ -408,7 +411,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     };
     drop(tb);
     let baseline = baseline.map(Path::canonicalize).transpose()?;
-    let control_hash = baseline.as_deref().map(cache::hash).transpose()?;
+    let control_hash = baseline.as_deref().map(cache::archive_hash).transpose()?;
     let control = baseline
         .as_ref()
         .map_or_else(|| "disabled".to_string(), |p| p.display().to_string());
@@ -435,7 +438,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     }
     let incumbent = old.as_ref().map(Cache::snapshot);
     if let (Some(c), Some(snapshot)) = (&old, &incumbent)
-        && cache::hash(snapshot)? != c.database
+        && cache::archive_hash(snapshot)? != c.database
     {
         return Err("incumbent snapshot changed".into());
     }
@@ -444,8 +447,10 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             .canonicalize()
             .ok()
             .or_else(|| Some(file.parent()?.canonicalize().ok()?.join(file.file_name()?)))
-        && (file == table
-            || Some(&file) == baseline.as_ref()
+        && (format::files(&table).contains(&file)
+            || baseline
+                .as_ref()
+                .is_some_and(|p| format::files(p).contains(&file))
             || file == source.canonicalize()?
             || file == binary.canonicalize()?
             || file.starts_with(
@@ -540,7 +545,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         Ok(())
     })?;
     if let (Some(c), Some(snapshot)) = (&old, &incumbent)
-        && cache::hash(snapshot)? != c.database
+        && cache::archive_hash(snapshot)? != c.database
     {
         return Err("incumbent snapshot changed during run".into());
     }
@@ -553,8 +558,8 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     if forecast && let Some(base) = &baseline {
         forecast::apply(&binary, base, jobs, &mut games)?;
     }
-    if cache::hash(&table)? != database
-        || baseline.as_deref().map(cache::hash).transpose()? != control_hash
+    if cache::archive_hash(&table)? != database
+        || baseline.as_deref().map(cache::archive_hash).transpose()? != control_hash
         || cache::hash(&binary)? != engine
         || cache::hash(&source)? != book
     {
@@ -598,6 +603,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             engine,
             book,
             database,
+            layers: format::files(&table).len(),
             baseline: control_hash,
             replay: replay.map(str::to_owned),
             measured: (work.len() < games.len())

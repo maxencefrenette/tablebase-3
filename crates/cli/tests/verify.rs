@@ -161,12 +161,15 @@ fn verify_four(tb: &Tablebase, mat: Material<2>) -> u64 {
 }
 
 #[test]
-#[ignore = "checks all positions in generated data/tablebase/4man.wdl, run in release mode"]
+#[ignore = "checks all four-piece positions in the active archive, run in release mode"]
 fn verify_native_tables() {
     let start = Instant::now();
-    let tb = Tablebase::load(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tablebase/4man.wdl"),
-    )
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tablebase");
+    let tb = Tablebase::load(if dir.join("large.wdl").exists() {
+        dir.join("large.wdl")
+    } else {
+        dir.join("4man.wdl")
+    })
     .unwrap();
     verify_small(&tb);
     verify_ep(&tb);
@@ -193,8 +196,13 @@ fn verify_five() {
     use shakmaty::EnPassantMode;
     use tablebase_probe::{Wdl, material_name};
 
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tablebase/5man.wdl");
-    assert!(path.metadata().unwrap().len() < 1_000_000_000);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tablebase");
+    let path = if dir.join("large.wdl").exists() {
+        dir.join("large.wdl")
+    } else {
+        dir.join("5man.wdl")
+    };
+    assert!(tablebase_probe::format::size(&path).unwrap() <= tablebase_probe::format::LIMIT);
     let tb = Tablebase::load(path).unwrap();
 
     // ...Qg4 reaches a loss in exactly 100 plies for White with a fresh

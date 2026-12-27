@@ -3,15 +3,16 @@ mod charts;
 mod inspect;
 mod positions;
 mod speed;
+mod tiers;
 
 use shakmaty::{CastlingMode, Chess, fen::Fen};
 use std::{env, error::Error, fs, path::Path};
-use tablebase_probe::Tablebase;
+use tablebase_probe::{Tablebase, format};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn probe(mut args: &[String], default: &Path) -> Result<()> {
-    const HELP: &str = "usage: tablebase-3 probe [--tables FILE] [--dtz] <FEN>
+    const HELP: &str = "usage: tablebase-3 probe [--tier NAME | --tables FILE] [--dtz] <FEN>
 WDL assumes a reset 50-move clock. DTZ is signed in plies and may be unavailable even for known WDL.";
     let mut distance = false;
     let mut table = default;
@@ -110,6 +111,17 @@ fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
     if !dir.as_os_str().is_empty() {
         fs::create_dir_all(dir)?;
     }
+    if format::LAYERS
+        .iter()
+        .any(|name| base.file_name() == Some(name.as_ref()))
+    {
+        if base.file_name() != Some("large.wdl".as_ref()) {
+            return Err("rebuild a class from large.wdl to keep the complete family".into());
+        }
+        return tiers::rebuild(dir, |_, out| {
+            Ok(target.generate(base, out, codec, format::LIMIT)?)
+        });
+    }
     // Never put a five-piece class in the four-piece base when starting
     // from a smaller installation. An explicit archive is always updated in place.
     let destination = active_archive(dir, pieces.len().min(5));
@@ -119,7 +131,7 @@ fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
 }
 
 fn archive_budget(dir: &Path, path: &Path) -> std::io::Result<u64> {
-    let mut budget = 1_000_000_000u64;
+    let mut budget = format::LIMIT;
     for n in 3..=5 {
         let other = dir.join(format!("{n}man.wdl"));
         if other != path && other.try_exists()? {
@@ -130,12 +142,21 @@ fn archive_budget(dir: &Path, path: &Path) -> std::io::Result<u64> {
 }
 
 fn generate(args: &[String], dir: &Path) -> Result<()> {
-    const HELP: &str = "usage: tablebase-3 generate [--five | --six] [--jobs N]
+    const HELP: &str = "usage: tablebase-3 generate [--five | --six] [--jobs N] [--out DIR]
+       tablebase-3 generate --tiers [--tables FILE] [--plan FILE] [--out DIR]
 Generate through four pieces. --five rebuilds complete five-piece coverage
-with selected distances. --six adds partial six-piece WDL and DTZ records
-to data/tablebase/5man.wdl, generating the five-piece base first if absent. Each job
-can use around 2 GiB.
+with selected distances. --six builds all three tiers with partial six-piece
+coverage, reusing the five-piece base if available. --tiers redistributes
+existing records without solving. Each solver job can use around 2 GiB.
 The default is up to four jobs. Use a release build.";
+    let mut options = args.to_vec();
+    let mut output = dir.to_owned();
+    if let Some(i) = options.iter().position(|a| a == "--out") {
+        output = options.get(i + 1).ok_or(HELP)?.into();
+        options.drain(i..i + 2);
+    }
+    let dir = &output;
+    let args = options.as_slice();
     let jobs = match args {
         [] => None,
         [opt] if opt == "--help" || opt == "-h" => {
@@ -156,23 +177,33 @@ The default is up to four jobs. Use a release build.";
         return Err("jobs must be positive".into());
     }
     fs::create_dir_all(dir)?;
-    let six = args.first().is_some_and(|s| s == "--six");
-    let base = dir.join("4man.wdl");
+    let full = dir.join("large.wdl");
     let archive = dir.join("5man.wdl");
-    if !six || !archive.try_exists()? {
-        publish(&base, |path| tablebase_3::generate_four().save(path))?;
-        if let Some(jobs) = jobs {
-            publish(&archive, |path| {
-                tablebase_3::generate_five(&base, path, jobs)
-            })?;
-        }
+    if args.first().is_some_and(|s| s == "--six") {
+        let jobs = jobs.unwrap();
+        return tiers::rebuild(dir, |stage, out| {
+            let base = if full.is_file() {
+                full
+            } else if archive.is_file() {
+                archive
+            } else {
+                let four = stage.join("4man.wdl");
+                let five = stage.join("5man.wdl");
+                tablebase_3::generate_four().save(&four)?;
+                tablebase_3::generate_five(&four, &five, jobs)?;
+                five
+            };
+            Ok(tablebase_3::generate_six(&base, out, jobs, format::LIMIT)?)
+        });
     }
-    // Keep a single self-contained archive. Its filename denotes the
-    // highest complete layer. A failed extension leaves the base intact.
-    if six && let Some(jobs) = jobs {
-        let budget = archive_budget(dir, &archive)?;
+    if dir.join("small.wdl").exists() {
+        return Err("use --out DIR for standalone generation, or --six to build the family".into());
+    }
+    let base = dir.join("4man.wdl");
+    publish(&base, |path| tablebase_3::generate_four().save(path))?;
+    if let Some(jobs) = jobs {
         publish(&archive, |path| {
-            tablebase_3::generate_six(&archive, path, jobs, budget)
+            tablebase_3::generate_five(&base, path, jobs)
         })?;
     }
     Ok(())
@@ -193,23 +224,62 @@ fn active_archive(dir: &Path, minimum: usize) -> std::path::PathBuf {
         .unwrap_or_else(|| dir.join(format!("{minimum}man.wdl")))
 }
 
+fn installed_archive(dir: &Path) -> std::path::PathBuf {
+    format::LAYERS
+        .iter()
+        .rev()
+        .map(|s| dir.join(s))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| active_archive(dir, 3))
+}
+
 fn main() -> Result<()> {
     const HELP: &str = "Usage: tablebase-3 <command> [options]
 
-  generate           Generate native tables in data/tablebase/ (see --five and --six)
+  generate           Solve tables (--six) or partition existing data (--tiers)
   verify             Verify a stored class (--table NAME)
   probe              Look up WDL or DTZ for a FEN
   coverage-charts    Regenerate the README WDL coverage charts
   inspect            Report per-class storage and compare archives
   analyze-benchmark  Diagnose conversions and time losses in saved games
   benchmark          Measure Elo in paired Stockfish games
+  benchmark-frontier Measure all tiers and the normalized linear Elo AUC
   benchmark-speed    Time Stockfish traces or random probes
 
-Run tablebase-3 benchmark --help for match options.";
+Use --tier small|medium|large instead of --tables FILE for read commands.
+The default is the largest installed tier. Run benchmark --help for match options.";
     let dir = workspace_root().join("data/tablebase");
-    let file = active_archive(&dir, 3);
-    let args: Vec<_> = env::args().skip(1).collect();
+    let file = installed_archive(&dir);
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "probe"
+                | "verify"
+                | "inspect"
+                | "benchmark"
+                | "benchmark-speed"
+                | "analyze-benchmark"
+                | "coverage-charts"
+        )
+    }) && let Some(i) = args.iter().position(|a| a == "--tier")
+    {
+        if args
+            .iter()
+            .filter(|a| matches!(a.as_str(), "--tier" | "--tables"))
+            .count()
+            != 1
+        {
+            return Err("select only one --tier or --tables".into());
+        }
+        let path = tiers::path(&dir, args.get(i + 1).ok_or("missing tier name")?)?;
+        args[i] = "--tables".to_owned();
+        args[i + 1] = path.to_str().ok_or("non-UTF8 table path")?.to_owned();
+    }
     match args.as_slice() {
+        [cmd, flag, rest @ ..] if cmd == "generate" && flag == "--tiers" => {
+            tiers::run(rest, &file, &dir)
+        }
         [cmd, rest @ ..] if cmd == "verify" => targeted(rest, &file, true),
         [cmd, rest @ ..] if cmd == "generate" && rest.iter().any(|a| a == "--table") => {
             targeted(rest, &file, false)
@@ -219,6 +289,7 @@ Run tablebase-3 benchmark --help for match options.";
         [cmd, rest @ ..] if cmd == "coverage-charts" => charts::run(rest, &file),
         [cmd, rest @ ..] if cmd == "inspect" => inspect::run(rest, &file),
         [cmd, rest @ ..] if cmd == "analyze-benchmark" => benchmark::analysis::run(rest, &file),
+        [cmd, rest @ ..] if cmd == "benchmark-frontier" => benchmark::frontier::run(rest),
         [cmd, rest @ ..] if cmd == "benchmark" => benchmark::run(rest, &file),
         [cmd, rest @ ..] if cmd == "benchmark-speed" => speed::run(rest, &file),
         [cmd] if cmd == "-h" || cmd == "--help" => {

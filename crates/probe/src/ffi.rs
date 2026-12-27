@@ -38,6 +38,9 @@ pub extern "C" fn tb3_coverage() {
 }
 
 /// Replace the process-wide table between searches and clear recorded coverage.
+/// Pass the final layer's path. Loading medium.wdl also opens small.wdl,
+/// and large.wdl opens both preceding layers from the same directory.
+/// All layers must be from the same generation.
 ///
 /// Returns the largest supported piece count, including kings. Writes the
 /// same count to `limit` unless `TB3_BENCHMARK` is `trace` or `plain`. Both

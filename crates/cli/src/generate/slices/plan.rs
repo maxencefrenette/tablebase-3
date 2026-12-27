@@ -144,13 +144,15 @@ pub fn generate_six(base: &Path, path: &Path, jobs: usize, limit: u64) -> io::Re
     let mut out = format::Writer::new(File::create_new(path)?)?;
     let mut bytes = format::OVERHEAD as u64;
     let mut partial = Vec::new();
-    for r in format::records(tb.records()) {
-        let r = r?;
-        if r.kind == Kind::Slices {
-            partial.push(r.key);
-        } else if !partial.contains(&r.key) {
-            bytes += r.whole.len() as u64;
-            out.append(&tb.records()[r.whole])?;
+    for stream in tb.streams() {
+        for r in format::records(stream) {
+            let r = r?;
+            if r.kind == Kind::Slices {
+                partial.push(r.key);
+            } else if !partial.contains(&r.key) {
+                bytes += r.whole.len() as u64;
+                out.append(&stream[r.whole])?;
+            }
         }
     }
     let classes: Vec<_> = Material::<4>::classes()
