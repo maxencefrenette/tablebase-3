@@ -1,24 +1,58 @@
-//! Endgame book loading, material filters and reproducible selection.
+//! Filter the sorted material runs first, then decode only sampled starts.
 use super::Result;
+pub(super) use crate::book::BOOK;
+use crate::book::Book;
 use fastrand::Rng;
-use shakmaty::{CastlingMode, Chess, Color::*, Piece, Position, Role::*, fen::Fen};
-use std::{path::Path, process::Command};
-pub(super) const BOOK: &str = "books/UHO_endgames_4555_v2.epd.zip";
+use shakmaty::{Chess, Color::*, Piece, Role::*};
+use std::{collections::HashMap, path::Path};
 
-// Necessary material condition, independent of either engine's choices.
-// Each missing non-pawn costs one promotion in addition to pawns retained.
-fn reachable(pos: &Chess, target: &[Piece], captures_only: bool) -> bool {
-    [White, Black].into_iter().any(|first| {
-        [White, Black].into_iter().all(|side| {
-            let color = if side == White { first } else { !first };
-            let have = |role: shakmaty::Role| pos.board().by_piece(role.of(color)).count();
-            let need =
-                |role: shakmaty::Role| target.iter().filter(|&&p| p == role.of(side)).count();
-            let promotions: usize = [Knight, Bishop, Rook, Queen]
-                .into_iter()
-                .map(|role| need(role).saturating_sub(have(role)))
-                .sum();
-            (!captures_only || promotions == 0) && have(Pawn) >= need(Pawn) + promotions
+pub(super) enum Openings {
+    Replay(Vec<Chess>),
+    Fishtest(Book),
+}
+impl Openings {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Replay(v) => v.len(),
+            Self::Fishtest(b) => b.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum Promotions {
+    #[default]
+    All,
+    Queens,
+    None,
+}
+
+fn material_counts(pieces: &[Piece]) -> [usize; 10] {
+    std::array::from_fn(|i| {
+        let piece =
+            [Pawn, Knight, Bishop, Rook, Queen][i % 5].of(if i < 5 { White } else { Black });
+        pieces.iter().filter(|&&p| p == piece).count()
+    })
+}
+
+// Captures can discard material. Each missing officer costs a pawn,
+// separately for each side and allowing either color orientation.
+fn reachable(have: [usize; 10], need: [usize; 10], mode: Promotions) -> bool {
+    [false, true].into_iter().any(|swap| {
+        [0, 5].into_iter().all(|i| {
+            let j = if swap { 5 - i } else { i };
+            let mut cost = need[j];
+            for k in 1..5 {
+                let missing = need[j + k].saturating_sub(have[i + k]);
+                if missing > 0
+                    && !matches!(mode, Promotions::All)
+                    && !(matches!(mode, Promotions::Queens) && k == 4)
+                {
+                    return false;
+                }
+                cost += missing;
+            }
+            have[i] >= cost
         })
     })
 }
@@ -26,56 +60,54 @@ fn reachable(pos: &Chess, target: &[Piece], captures_only: bool) -> bool {
 pub(super) fn read_book(
     path: &Path,
     target: Option<&[Piece]>,
-    captures_only: bool,
-) -> Result<Vec<Chess>> {
-    if !path.is_file() {
-        return Err(format!("missing {}, run mise run benchmark-setup", path.display()).into());
-    }
-    let out = Command::new("unzip").arg("-p").arg(path).output()?;
-    if !out.status.success() {
-        return Err(format!(
-            "cannot extract {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
-    }
-    let mut positions = Vec::new();
-    for line in std::str::from_utf8(&out.stdout)?
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let pos = line
-            .parse::<Fen>()?
-            .into_position::<Chess>(CastlingMode::Standard)?;
-        if pos.is_game_over() || pos.halfmoves() >= 100 {
-            return Err(format!("finished game in book: {line}").into());
-        }
-        if target.is_none_or(|t| reachable(&pos, t, captures_only)) {
-            positions.push(pos);
-        }
-    }
-    Ok(positions)
+    mode: Promotions,
+) -> Result<Openings> {
+    let need = target.map(material_counts);
+    Ok(Openings::Fishtest(Book::open(path, |m| {
+        need.is_none_or(|n| reachable(m.map(usize::from), n, mode))
+    })?))
 }
 
+// Sparse Fisher-Yates. The prefix is independent of requested sample size.
+// Preserve the historical in-memory shuffle for replay logs.
 pub(super) fn select(
-    mut positions: Vec<Chess>,
+    positions: Openings,
     seed: u64,
     skip: usize,
     pairs: usize,
 ) -> Result<Vec<Chess>> {
-    if skip.saturating_add(pairs) > positions.len() {
+    let n = positions.len();
+    if skip > n || pairs > n - skip {
         return Err(format!(
-            "requested {pairs} pairs after skipping {skip}, only {} eligible starts",
-            positions.len()
+            "requested {pairs} pairs after skipping {skip}, only {n} eligible starts"
         )
         .into());
     }
-    Rng::with_seed(seed).shuffle(&mut positions);
-    Ok(positions.into_iter().skip(skip).take(pairs).collect())
+    let mut rng = Rng::with_seed(seed);
+    match positions {
+        Openings::Replay(mut v) => {
+            rng.shuffle(&mut v);
+            Ok(v.into_iter().skip(skip).take(pairs).collect())
+        }
+        Openings::Fishtest(book) => {
+            let mut swaps = HashMap::new();
+            let mut indices = Vec::with_capacity(pairs);
+            for i in 0..skip + pairs {
+                let j = rng.usize(i..n);
+                let first = swaps.remove(&i).unwrap_or(i);
+                let drawn = if i == j {
+                    first
+                } else {
+                    swaps.insert(j, first).unwrap_or(j)
+                };
+                if i >= skip {
+                    indices.push(drawn)
+                }
+            }
+            book.sample(&indices)
+        }
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,8 +116,15 @@ mod tests {
     fn material_and_promotions() -> Result<()> {
         let target = material("KRPPvKRP")?;
         let fits = |name: &str, captures_only| {
-            let pos = crate::positions::sample(&mut Rng::with_seed(17), &material(name).unwrap());
-            reachable(&pos, &target, captures_only)
+            reachable(
+                material_counts(&material(name).unwrap()),
+                material_counts(&target),
+                if captures_only {
+                    Promotions::None
+                } else {
+                    Promotions::All
+                },
+            )
         };
         assert!(fits("KRPvKQRPP", true)); // swapped colors and extra queen
         assert!(!fits("KRPvKRP", false));
@@ -93,6 +132,18 @@ mod tests {
         assert!(!fits("KPPPvKRP", true));
         assert!(!fits("KPPvKRP", false)); // can't promote a required pawn
         assert!(!fits("KRRPPPPvKP", false)); // can't transfer a rook
+        let have = material_counts(&material("KPPvKP")?);
+        for (class, ok) in [
+            ("KQvKP", true),
+            ("KNvKP", false),
+            ("KBvKP", false),
+            ("KRvKP", false),
+        ] {
+            assert_eq!(
+                reachable(have, material_counts(&material(class)?), Promotions::Queens),
+                ok
+            );
+        }
         Ok(())
     }
 
@@ -102,7 +153,7 @@ mod tests {
         let positions: Vec<_> = (0..3)
             .map(|_| sample(&mut rng, &material("KQvK").unwrap()))
             .collect();
-        let starts = |skip, pairs| select(positions.clone(), 42, skip, pairs);
+        let starts = |skip, pairs| select(Openings::Replay(positions.clone()), 42, skip, pairs);
         let all = starts(0, 3)?;
         assert_eq!(all[..1], starts(0, 1)?);
         assert_eq!(all[1..], starts(1, 2)?);

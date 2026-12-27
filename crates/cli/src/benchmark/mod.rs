@@ -42,7 +42,7 @@ const LOG_HEADER: &str =
     "pair\tassisted\thalfpoints\tend\thits\tfirst_hit_men\tbaseline_us\tassisted_us\tposition";
 const HELP: &str = "Usage: tablebase-3 benchmark [options]
 
-Measure endgame Elo on UHO_endgames_4555_v2. Play both colors with the
+Measure endgame Elo on 12-piece Fishtest positions. Play both colors with the
 same Stockfish executable, one thread and 4 MiB hash per side. The baseline
 uses no tables by default. Each side gets 1s + 10ms per move.
 Run mise run benchmark-setup once to get started.
@@ -61,6 +61,7 @@ Run mise run benchmark-setup once to get started.
   --jobs N        Concurrent pairs (default all available cores).
   --table NAME    Keep starts with material that can reach NAME in either
                   orientation, allowing captures and promotions.
+  --no-underpromotions Allow queen promotions only when filtering starts.
   --captures-only Exclude starts requiring promotions to reach NAME.
   --count         Show eligibility without running games.
   --engine FILE   Stockfish binary (default stockfish/src/stockfish).
@@ -227,6 +228,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     let mut forecast = false;
     let mut replay = None;
     let (mut table, mut baseline, mut log) = (path, None, None);
+    let mut no_underpromotions = false;
     let (mut count, mut verbose, mut coverage, mut captures_only) = (false, false, false, false);
     let (mut changed, mut against, mut save) = (None, None, None);
     let (mut pairs, mut seed, mut skip, mut filter) = (None, None, None, None);
@@ -240,6 +242,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             "--jobs" => jobs = value()?.parse()?,
             "--engine" => binary = value()?.into(),
             "--verbose" => verbose = true,
+            "--no-underpromotions" => no_underpromotions = true,
             "--captures-only" => captures_only = true,
             "--count" => count = true,
             "--table" => filter = Some(value()?.to_owned()),
@@ -263,9 +266,15 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     if let Some(n) = override_jobs {
         jobs = n
     }
-    if replay.is_some() && (filter.is_none() || captures_only || against.is_some() || forecast) {
+    if replay.is_some()
+        && (filter.is_none()
+            || captures_only
+            || no_underpromotions
+            || against.is_some()
+            || forecast)
+    {
         return Err(
-            "--replay requires --table and cannot use --against, --forecast or --captures-only"
+            "--replay requires --table and cannot use --against, --forecast or promotion filters"
                 .into(),
         );
     }
@@ -301,11 +310,18 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         settings.filter = filter
     }
     settings.captures_only |= captures_only;
+    settings.no_underpromotions |= no_underpromotions;
+    let mode = match (settings.captures_only, settings.no_underpromotions) {
+        (true, true) => return Err("choose only one promotion filter".into()),
+        (true, false) => openings::Promotions::None,
+        (false, true) => openings::Promotions::Queens,
+        _ => openings::Promotions::All,
+    };
     if jobs == 0 || settings.pairs == 0 {
         return Err("jobs and pairs must be positive".into());
     }
-    if settings.captures_only && settings.filter.is_none() {
-        return Err("--captures-only requires --table".into());
+    if (settings.captures_only || settings.no_underpromotions) && settings.filter.is_none() {
+        return Err("promotion filters require --table".into());
     }
     let target = settings.filter.as_deref().map(material).transpose()?;
     if target.as_ref().is_some_and(|p| p.len() > 7) {
@@ -323,16 +339,18 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         if pairs.is_none() {
             settings.pairs = starts.len().saturating_sub(settings.skip);
         }
-        (cache::path(name)?, starts)
+        (cache::path(name)?, openings::Openings::Replay(starts))
     } else {
         let source = crate::workspace_root().join(BOOK);
-        let positions = read_book(&source, target.as_deref(), settings.captures_only)?;
+        let positions = read_book(&source, target.as_deref(), mode)?;
         println!(
             "{BOOK} | {} eligible starts | {}{}",
             positions.len(),
             settings.filter.as_deref().unwrap_or("all material"),
             if settings.captures_only {
                 " (captures only)"
+            } else if settings.no_underpromotions {
+                " (queen promotions only)"
             } else {
                 ""
             }

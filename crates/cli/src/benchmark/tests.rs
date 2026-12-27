@@ -119,7 +119,11 @@ fn trace_preserves_search_results() -> Result<()> {
     let fixture = FourMan::open()?;
     let path = fixture.path.clone();
     let starts = select(
-        read_book(&crate::workspace_root().join(BOOK), None, false)?,
+        read_book(
+            &crate::workspace_root().join(BOOK),
+            None,
+            Default::default(),
+        )?,
         42,
         0,
         8,

@@ -1,4 +1,5 @@
 mod benchmark;
+mod book;
 mod charts;
 mod inspect;
 mod positions;
@@ -236,6 +237,7 @@ fn installed_archive(dir: &Path) -> std::path::PathBuf {
 fn main() -> Result<()> {
     const HELP: &str = "Usage: tablebase-3 <command> [options]
 
+  prepare-book       Build the 12-piece Fishtest book
   generate           Solve tables (--six) or partition existing data (--tiers)
   verify             Verify a stored class (--table NAME)
   probe              Look up WDL or DTZ for a FEN
@@ -277,6 +279,7 @@ The default is the largest installed tier. Run benchmark --help for match option
         args[i + 1] = path.to_str().ok_or("non-UTF8 table path")?.to_owned();
     }
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "prepare-book" => book::run(rest),
         [cmd, flag, rest @ ..] if cmd == "generate" && flag == "--tiers" => {
             tiers::run(rest, &file, &dir)
         }

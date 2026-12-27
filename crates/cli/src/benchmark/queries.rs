@@ -108,7 +108,11 @@ pub(crate) fn capture(
     } else {
         eprintln!("Recording timed Stockfish searches from {BOOK}");
         select(
-            read_book(&crate::workspace_root().join(BOOK), None, false)?,
+            read_book(
+                &crate::workspace_root().join(BOOK),
+                None,
+                Default::default(),
+            )?,
             42,
             0,
             8,

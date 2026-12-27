@@ -18,6 +18,8 @@ pub struct Settings {
     pub seed: u64,
     pub filter: Option<String>,
     pub captures_only: bool,
+    #[serde(default)]
+    pub no_underpromotions: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +30,7 @@ impl Default for Settings {
             seed: 42,
             filter: None,
             captures_only: false,
+            no_underpromotions: false,
         }
     }
 }

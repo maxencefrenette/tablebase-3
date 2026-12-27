@@ -9,11 +9,13 @@ make -C stockfish/src -j4 build ARCH=native EXTRALDFLAGS=../../target/release/li
 """
 
 [tasks.benchmark-setup]
-description = "Build Stockfish and verify the UHO endgame book"
+description = "Build Stockfish and prepare the Fishtest endgame book"
 depends = ["stockfish"]
 run = """
-git submodule update --init -- books
 cargo build --release -p tablebase-3
+if [ ! -f data/opening_book/fishtest-12.parquet ]; then
+    target/release/tablebase-3 prepare-book
+fi
 if [ ! -f data/tablebase/small.wdl ] && [ ! -f data/tablebase/5man.wdl ] && [ ! -f data/tablebase/4man.wdl ] && [ ! -f data/tablebase/3man.wdl ]; then
     target/release/tablebase-3 generate
 fi
