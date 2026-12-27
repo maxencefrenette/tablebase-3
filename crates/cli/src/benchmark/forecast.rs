@@ -2,19 +2,14 @@
 //! tables become eligible. A separate baseline search sees just the
 //! position at entry. It never sees the continuation or the final score.
 use super::{Engine, Game, Mode, Result};
-use shakmaty::{CastlingMode, Chess, Color, EnPassantMode, Position, fen::Fen, uci::UciMove};
+use shakmaty::{Chess, Color, EnPassantMode, Position, fen::Fen, uci::UciMove};
 use std::{path::Path, thread};
 use tablebase_probe::{Tablebase, Wdl};
 
 // Replay after both clocks have stopped. Only count positions where a
 // player had a turn, including the last attempted move on a time loss.
 fn entry(game: &Game) -> Result<Option<Chess>> {
-    let (fen, moves) = game
-        .history
-        .strip_prefix("position fen ")
-        .and_then(|s| s.split_once(" moves"))
-        .ok_or("missing benchmark history")?;
-    let mut pos: Chess = fen.parse::<Fen>()?.into_position(CastlingMode::Standard)?;
+    let (mut pos, moves) = super::history::parse(game)?;
     for uci in moves.split_whitespace() {
         if pos.board().occupied().count() <= 7 {
             return Ok(Some(pos));

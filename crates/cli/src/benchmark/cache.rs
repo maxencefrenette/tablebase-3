@@ -38,8 +38,14 @@ pub struct Cache {
     pub engine: String,
     pub book: String,
     pub database: String,
+    #[serde(default)]
+    pub baseline: Option<String>,
+    #[serde(default)]
+    pub replay: Option<String>,
     pub bytes: u64,
     pub tables: BTreeMap<String, String>,
+    #[serde(default)]
+    pub measured: Option<Vec<usize>>,
     pub games: Vec<Game>,
 }
 
@@ -76,7 +82,7 @@ pub fn payloads(tb: &Tablebase) -> BTreeMap<String, String> {
 }
 
 // Version the match rules, clock, UCI settings and trace protocol together.
-const VERSION: &str = "tb3-v3/1000+10ms/hash4/threads1/max7";
+pub(super) const VERSION: &str = "tb3-v3/1000+10ms/hash4/threads1/max7";
 impl Cache {
     pub fn load(name: &str) -> Result<Self> {
         let bytes = fs::read(path(name)?).map_err(|e| format!("cannot load {name}: {e}"))?;
@@ -93,6 +99,19 @@ impl Cache {
             return Err("invalid cache game count or score".into());
         }
         Ok(c)
+    }
+    // Sparse screens also retain unplayed games for the coverage index.
+    pub fn measured_games(self) -> impl Iterator<Item = (usize, Game)> {
+        let offset = self.settings.skip * 2;
+        self.games
+            .into_iter()
+            .enumerate()
+            .filter(move |(i, _)| {
+                self.measured
+                    .as_ref()
+                    .is_none_or(|v| v.binary_search(&(i / 2)).is_ok())
+            })
+            .map(move |(i, g)| (i + offset, g))
     }
     pub fn snapshot(&self) -> PathBuf {
         directory().join(format!("{}.wdl", self.database))
@@ -115,9 +134,19 @@ impl Cache {
             fs::rename(tmp, &snapshot)?;
         }
         let data = serde_json::to_vec(self)?;
-        let mut out = File::create_new(&file)?;
-        writeln!(out, "{VERSION} {}", blake3::hash(&data))?;
-        out.write_all(&data)?;
+        // Leave no partial final cache if writing runs out of disk space.
+        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+        let mut out = File::create_new(&tmp)?;
+        let mut publish = || -> Result<()> {
+            writeln!(out, "{VERSION} {}", blake3::hash(&data))?;
+            out.write_all(&data)?;
+            out.sync_all()?;
+            fs::hard_link(&tmp, &file)?;
+            Ok(())
+        };
+        let result = publish();
+        fs::remove_file(tmp)?;
+        result?;
         println!("Saved {}", file.display());
         Ok(())
     }
@@ -241,6 +270,9 @@ mod tests {
             engine: "engine".into(),
             book: "book".into(),
             database: "hash".into(),
+            baseline: None,
+            replay: None,
+            measured: None,
             bytes: 0,
             tables: BTreeMap::from([("d:KQvK".into(), "old".into())]),
             games: vec![],

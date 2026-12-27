@@ -10,6 +10,7 @@ use std::{
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
     Native,
+    Queries,
     #[cfg(test)]
     Plain,
     Trace,
@@ -51,6 +52,7 @@ impl Engine {
                 "TB3_BENCHMARK",
                 match mode {
                     Mode::Native => "",
+                    Mode::Queries => "queries",
                     #[cfg(test)]
                     Mode::Plain => "plain",
                     Mode::Trace => "trace",
@@ -91,7 +93,7 @@ impl Engine {
         if (engine.cardinality != 0) != table.is_some() {
             return Err("failed to activate the tablebase in Stockfish".into());
         }
-        if mode != Mode::Native && engine.cardinality != 7 {
+        if !matches!(mode, Mode::Native | Mode::Queries) && engine.cardinality != 7 {
             return Err(
                 "rebuild Stockfish with mise run stockfish for seven-piece benchmark probes".into(),
             );

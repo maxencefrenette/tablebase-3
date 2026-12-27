@@ -5,7 +5,7 @@ fn elo(score: f64) -> f64 {
     400.0 * (score / (1.0 - score)).log10()
 }
 
-fn report(results: [usize; 3], pairs: &[usize], verbose: bool) {
+fn report(results: [usize; 3], pairs: &[usize], verbose: bool, conditional: bool) {
     let score = pairs.iter().sum::<usize>() as f64 / (4 * pairs.len()) as f64;
     let [losses, draws, wins] = results;
     if verbose {
@@ -23,7 +23,12 @@ fn report(results: [usize; 3], pairs: &[usize], verbose: bool) {
         Some([lo, hi]) => format!("95% paired bootstrap CI [{:+.1}, {:+.1}]", lo, hi),
         None => "CI unavailable (no variation between pairs)".to_owned(),
     };
-    println!("Endgame Elo {:+.1} | {ci}", elo(score));
+    let label = if conditional {
+        "Conditional replay"
+    } else {
+        "Endgame"
+    };
+    println!("{label} Elo {:+.1} | {ci}", elo(score));
 }
 
 // Resample complete opening pairs with the same draw for both versions.
@@ -85,7 +90,13 @@ fn pair_scores(games: &[&Game]) -> Vec<usize> {
         .collect()
 }
 
-pub(super) fn summary(games: &[&Game], reference: &[&Game], verbose: bool, cardinality: usize) {
+pub(super) fn summary(
+    games: &[&Game],
+    reference: &[&Game],
+    verbose: bool,
+    cardinality: usize,
+    conditional: bool,
+) {
     let mut results = [0; 3];
     let mut flags = [0; 2];
     for g in games {
@@ -114,7 +125,7 @@ pub(super) fn summary(games: &[&Game], reference: &[&Game], verbose: bool, cardi
         println!("Timeouts: {} control, {} candidate", flags[0], flags[1]);
     }
     let scores = pair_scores(games);
-    report(results, &scores, verbose);
+    report(results, &scores, verbose, conditional);
     if !reference.is_empty() {
         let incumbent_flags = reference.iter().filter(|g| g.flagged == Some(1)).count();
         if incumbent_flags > 0 {

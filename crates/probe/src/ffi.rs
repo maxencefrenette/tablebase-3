@@ -28,6 +28,9 @@ static TABLE: RwLock<Option<Tablebase>> = RwLock::new(None);
 /// trace prints only the command name.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb3_coverage() {
+    if crate::coverage::report_queries() {
+        return;
+    }
     if let Some(table) = TABLE.read().unwrap().as_ref() {
         table.clear_memos();
     }
@@ -52,7 +55,7 @@ pub unsafe extern "C" fn tb3_load(path: *const c_char, limit: &mut i32) -> i32 {
     let count = table.as_ref().map_or(0, Tablebase::max_pieces);
     *TABLE.write().unwrap() = table;
     let mode = std::env::var("TB3_BENCHMARK").unwrap_or_default();
-    crate::coverage::enable(mode == "trace");
+    crate::coverage::enable(&mode);
     *limit = if count > 0 && matches!(mode.as_str(), "trace" | "plain") {
         7
     } else {
@@ -197,7 +200,12 @@ pub extern "C" fn tb3_probe_wdl(
     turn: i32,
     ep: i32,
 ) -> i32 {
-    crate::coverage::record(white, black, [pawn, knight, bishop, rook, queen], 'w');
+    crate::coverage::probe(
+        [white, black, pawn, knight, bishop, rook, queen, king],
+        turn,
+        ep,
+        'w',
+    );
     let table = TABLE.read().unwrap();
     let Some(tb) = table.as_ref() else {
         return i32::MAX;
@@ -246,7 +254,12 @@ pub extern "C" fn tb3_probe_dtz(
     turn: i32,
     ep: i32,
 ) -> i32 {
-    crate::coverage::record(white, black, [pawn, knight, bishop, rook, queen], 'd');
+    crate::coverage::probe(
+        [white, black, pawn, knight, bishop, rook, queen, king],
+        turn,
+        ep,
+        'd',
+    );
     let table = TABLE.read().unwrap();
     let Some(tb) = table.as_ref() else {
         return i32::MAX;

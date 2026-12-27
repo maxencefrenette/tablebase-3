@@ -1,6 +1,9 @@
 //! Paired, color-reversed matches with and without tablebases.
+pub(crate) mod queries;
 
+pub(crate) mod analysis;
 mod cache;
+mod checkpoint;
 mod stats;
 use crate::positions::material;
 use cache::{Cache, Index, Settings};
@@ -8,6 +11,7 @@ use cache::{Cache, Index, Settings};
 mod engine;
 mod forecast;
 mod game;
+mod history;
 mod openings;
 #[cfg(test)]
 mod tests;
@@ -45,6 +49,9 @@ Run mise run benchmark-setup once to get started.
   --seed N        Shuffle seed (default 42).
   --skip N        Skip shuffled positions after filtering (default 0).
   --save NAME     Save games, coverage and timed table snapshot under data/elo/cache.
+  --resume NAME   Resume a saved run with matching inputs. Optionally override --jobs.
+  --replay NAME    Restart both colors one move before entering --table in saved games.
+                   One start per original opening, fresh clocks and repetition history.
   --against NAME  Compare against a saved incumbent. Inherit its settings.
   --changed LIST  Replay probes of e.g. KRPPvKRP,dtz:KQvKR (includes misses).
                   Other changed payloads are added automatically.
@@ -70,7 +77,7 @@ no earlier effect and zero gain on skipped games. For full confirmation omit
 --changed and --coverage.
 Use --against NAME --count [--coverage] to inspect a saved run.
 Filtering selects starting positions. All loaded tables remain active.
-Use benchmark-speed for random probe timing.";
+Use benchmark-speed for Stockfish trace or random probe timing.";
 
 struct Match<'a> {
     binary: &'a Path,
@@ -134,7 +141,7 @@ impl Match<'_> {
                             };
                             // Counterbalance order within each pair. Each timed run
                             // has a fresh raw opponent game and independent clocks.
-                            let (game, reference) = if (i / 2 + i % 2).is_multiple_of(2) {
+                            let (game, reference) = if (id / 2 + id % 2).is_multiple_of(2) {
                                 (
                                     play_one(candidate)?,
                                     incumbent.as_mut().map(play_one).transpose()?,
@@ -189,9 +196,33 @@ fn log_game(f: &mut File, id: usize, skip: usize, g: &Game) -> Result<()> {
 
 pub fn run(args: &[String], path: &Path) -> Result<()> {
     let started = Instant::now();
+    let resume = args.iter().position(|a| a == "--resume");
+    let mut journal = None;
+    let mut original = args.to_vec();
+    let mut override_jobs = None;
+    if let Some(i) = resume {
+        let name = args.get(i + 1).ok_or(HELP)?;
+        original.drain(i..i + 2);
+        match original.as_slice() {
+            [] => (),
+            [flag, n] if flag == "--jobs" => override_jobs = Some(n.parse::<usize>()?),
+            _ => return Err("use --resume NAME [--jobs N] alone".into()),
+        }
+        let j = checkpoint::Journal::open(name, true)?;
+        original = j.header()?.args;
+        if !original
+            .windows(2)
+            .any(|a| a[0] == "--save" && a[1] == *name)
+        {
+            return Err("wrong checkpoint name".into());
+        }
+        journal = Some(j);
+    }
+    let args = &original;
     let mut jobs = thread::available_parallelism().map_or(1, usize::from);
     let mut binary = default_binary();
     let mut forecast = false;
+    let mut replay = None;
     let (mut table, mut baseline, mut log) = (path, None, None);
     let (mut count, mut verbose, mut coverage, mut captures_only) = (false, false, false, false);
     let (mut changed, mut against, mut save) = (None, None, None);
@@ -213,6 +244,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             "--log" => log = Some(Path::new(value()?)),
             "--tables" => table = Path::new(value()?),
             "--save" => save = Some(value()?),
+            "--replay" => replay = Some(value()?),
             "--against" => against = Some(value()?),
             "--changed" => changed = Some(value()?),
             "--coverage" => coverage = true,
@@ -225,10 +257,19 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             _ => return Err(format!("unknown option {arg}, see benchmark --help").into()),
         }
     }
+    if let Some(n) = override_jobs {
+        jobs = n
+    }
+    if replay.is_some() && (filter.is_none() || captures_only || against.is_some() || forecast) {
+        return Err(
+            "--replay requires --table and cannot use --against, --forecast or --captures-only"
+                .into(),
+        );
+    }
     if changed.is_some() && against.is_none() {
         return Err("--changed requires --against".into());
     }
-    if baseline.is_some() && (against.is_some() || save.is_some()) {
+    if baseline.is_some() && against.is_some() {
         return Err("saved comparisons always use raw Stockfish as opponent".into());
     }
     if forecast && (baseline.is_none() || coverage || count) {
@@ -257,38 +298,55 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         settings.filter = filter
     }
     settings.captures_only |= captures_only;
-    let Settings {
-        pairs,
-        seed,
-        skip,
-        ref filter,
-        captures_only,
-        ..
-    } = settings;
-    if jobs == 0 || pairs == 0 {
+    if jobs == 0 || settings.pairs == 0 {
         return Err("jobs and pairs must be positive".into());
     }
-    if captures_only && filter.is_none() {
+    if settings.captures_only && settings.filter.is_none() {
         return Err("--captures-only requires --table".into());
     }
-    let source = crate::workspace_root().join(BOOK);
-    let target = filter.as_deref().map(material).transpose()?;
-    let positions = read_book(&source, target.as_deref(), captures_only)?;
-    println!(
-        "{BOOK} | {} eligible starts | {}{}",
-        positions.len(),
-        filter.as_deref().unwrap_or("all material"),
-        if captures_only {
-            " (captures only)"
-        } else {
-            ""
+    let target = settings.filter.as_deref().map(material).transpose()?;
+    if target.as_ref().is_some_and(|p| p.len() > 7) {
+        return Err("material exceeds the seven-piece benchmark limit".into());
+    }
+    let (source, positions) = if let Some(name) = replay {
+        let c = Cache::load(name)?;
+        let class = tablebase_probe::material_name(target.as_ref().unwrap());
+        let games: Vec<_> = c.measured_games().map(|(_, g)| g).collect();
+        let starts = history::starts(&games, &class, settings.seed)?;
+        println!(
+            "Conditional replay from {name} | {} eligible opening pairs entering {class} | fresh clocks",
+            starts.len()
+        );
+        if pairs.is_none() {
+            settings.pairs = starts.len().saturating_sub(settings.skip);
         }
-    );
+        (cache::path(name)?, starts)
+    } else {
+        let source = crate::workspace_root().join(BOOK);
+        let positions = read_book(&source, target.as_deref(), settings.captures_only)?;
+        println!(
+            "{BOOK} | {} eligible starts | {}{}",
+            positions.len(),
+            settings.filter.as_deref().unwrap_or("all material"),
+            if settings.captures_only {
+                " (captures only)"
+            } else {
+                ""
+            }
+        );
+        (source, positions)
+    };
+    let Settings {
+        pairs, seed, skip, ..
+    } = settings;
     if count && old.is_none() {
         if coverage {
             return Err("--coverage --count needs --against NAME".into());
         }
         return Ok(());
+    }
+    if pairs == 0 {
+        return Err("no matching replay starts after skipping".into());
     }
     if !binary.is_file() {
         return Err(format!(
@@ -300,6 +358,9 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     let engine = cache::hash(&binary)?;
     let book = cache::hash(&source)?;
     if let Some(c) = &old {
+        if c.baseline.is_some() || c.replay.is_some() {
+            return Err("--against needs a saved raw-opponent comparison".into());
+        }
         c.validate(&settings, &engine, &book)?;
         if count {
             let index = Index::build(&c.games);
@@ -337,7 +398,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     let bytes = table.metadata()?.len();
     let database = cache::hash(&table)?;
     // Confirmation runs pay no per-probe tracing overhead unless saving.
-    let trace = save.is_some() || changed.is_some() || coverage;
+    let trace = (save.is_some() && baseline.is_none()) || changed.is_some() || coverage;
     let tb = tablebase_probe::Tablebase::load(&table)?;
     let cardinality = tb.max_pieces();
     let tables = if trace {
@@ -351,11 +412,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     let control = baseline
         .as_ref()
         .map_or_else(|| "disabled".to_string(), |p| p.display().to_string());
-    if let Some(name) = filter
-        && name.len() - 1 > 7
-    {
-        return Err(format!("{name} exceeds the seven-piece benchmark limit.").into());
-    }
     let mut selected = vec![true; 2 * pairs];
     let mut keys = None;
     if let (Some(c), Some(list)) = (&old, changed) {
@@ -384,7 +440,10 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         return Err("incumbent snapshot changed".into());
     }
     if let Some(file) = log
-        && let Ok(file) = file.canonicalize()
+        && let Some(file) = file
+            .canonicalize()
+            .ok()
+            .or_else(|| Some(file.parent()?.canonicalize().ok()?.join(file.file_name()?)))
         && (file == table
             || Some(&file) == baseline.as_ref()
             || file == source.canonicalize()?
@@ -396,10 +455,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             ))
     {
         return Err("--log cannot overwrite a benchmark input".into());
-    }
-    let mut log = log.map(File::create).transpose()?;
-    if let Some(f) = &mut log {
-        writeln!(f, "{LOG_HEADER}")?;
     }
     if let Some(c) = &old {
         println!(
@@ -421,6 +476,41 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     );
     let mut games: Vec<Option<Game>> = (0..2 * pairs).map(|_| None).collect();
     let mut fresh: Vec<Option<Game>> = (0..2 * pairs).map(|_| None).collect();
+    let mut pending = work.clone();
+    if let Some(name) = save {
+        let header = checkpoint::Header {
+            args: original.clone(),
+            version: cache::VERSION.into(),
+            engine: engine.clone(),
+            book: book.clone(),
+            database: database.clone(),
+            baseline: control_hash.clone(),
+            incumbent: against.map(|s| cache::hash(&cache::path(s)?)).transpose()?,
+            settings: settings.clone(),
+        };
+        if let Some(j) = &mut journal {
+            j.restore(&header, &selected, &mut games, &mut fresh)?;
+            pending.retain(|&i| games[i].is_none());
+            println!(
+                "Restored {} complete pairs, {} remaining",
+                (work.len() - pending.len()) / 2,
+                pending.len() / 2
+            );
+        } else {
+            let mut j = checkpoint::Journal::open(name, false)?;
+            j.start(&header)?;
+            journal = Some(j);
+        }
+    }
+    let mut log = log.map(File::create).transpose()?;
+    if let Some(f) = &mut log {
+        writeln!(f, "{LOG_HEADER}")?;
+        for &id in &work {
+            if let Some(g) = &games[id] {
+                log_game(f, id, skip, g)?;
+            }
+        }
+    }
     let watch = if let Some(base) = baseline.as_ref().filter(|_| coverage) {
         let prior = cache::payloads(&tablebase_probe::Tablebase::load(base)?);
         let changed = cache::different(&prior, &tables);
@@ -438,12 +528,15 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         watch,
         cardinality,
     };
-    runner.run(&starts, &work, |id, g, other| {
+    runner.run(&starts, &pending, |id, g, other| {
         if let Some(f) = &mut log {
             log_game(f, id, skip, &g)?;
         }
         games[id] = Some(g);
         fresh[id] = other;
+        if let Some(j) = &mut journal {
+            j.record(id, &games, &fresh)?;
+        }
         Ok(())
     })?;
     if let (Some(c), Some(snapshot)) = (&old, &incumbent)
@@ -478,7 +571,7 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         );
     }
     println!("Scored {} color-reversed pairs", actual.len() / 2);
-    stats::summary(&actual, &reference, verbose, cardinality);
+    stats::summary(&actual, &reference, verbose, cardinality, replay.is_some());
     if forecast {
         stats::screen(
             &actual,
@@ -505,11 +598,18 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             engine,
             book,
             database,
+            baseline: control_hash,
+            replay: replay.map(str::to_owned),
+            measured: (work.len() < games.len())
+                .then(|| work.iter().step_by(2).map(|id| id / 2).collect()),
             bytes,
             tables,
             games,
         }
         .save(name, &table)?;
+        if let Some(j) = journal {
+            j.finish()?;
+        }
     }
     if let Some(index) = frequencies {
         index.report();

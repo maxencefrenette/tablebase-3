@@ -246,6 +246,18 @@ pub fn id([a, b]: [Square; 2]) -> usize {
 }
 
 const DIRECTORY: usize = 4097 * 4;
+
+/// Number of nonempty pawn placements in a validated WDL or DTZ payload.
+pub fn placement_count(data: &[u8]) -> io::Result<usize> {
+    let dir = data.get(..DIRECTORY).ok_or_else(invalid)?;
+    Ok(dir
+        .as_chunks::<4>()
+        .0
+        .windows(2)
+        .filter(|w| w[0] != w[1])
+        .count())
+}
+
 #[cfg(feature = "encode")]
 pub fn pack(mut segments: Vec<([Square; 2], Vec<u8>)>) -> io::Result<Vec<u8>> {
     segments.sort_unstable_by_key(|(p, _)| id(*p));

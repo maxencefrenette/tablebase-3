@@ -7,23 +7,60 @@ use std::{
     io::Write,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
+const COVERAGE: u8 = 1;
+const QUERIES: u8 = 2;
+static MODE: AtomicU8 = AtomicU8::new(0);
+// Only used by the speed benchmark. Drain after each timed search.
+static CALLS: Mutex<Vec<[u64; 10]>> = Mutex::new(Vec::new());
 static SEEN: Mutex<BTreeSet<(u32, char)>> = Mutex::new(BTreeSet::new());
 
-pub(super) fn enable(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
+pub(super) fn enable(mode: &str) {
+    MODE.store(
+        match mode {
+            "trace" => COVERAGE,
+            "queries" => QUERIES,
+            _ => 0,
+        },
+        Ordering::Relaxed,
+    );
+    CALLS.lock().unwrap().clear();
     SEEN.lock().unwrap().clear();
 }
 
 #[inline]
-pub(super) fn record(white: u64, black: u64, roles: [u64; 5], kind: char) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
+pub(super) fn probe(masks: [u64; 8], turn: i32, ep: i32, kind: char) {
+    match MODE.load(Ordering::Relaxed) {
+        COVERAGE => {
+            let [w, b, p, n, s, r, q, _] = masks;
+            record(w, b, [p, n, s, r, q], kind)
+        }
+        QUERIES => {
+            let mut calls = CALLS.lock().unwrap();
+            // Bound memory even if a non-benchmark caller forgets to drain.
+            if calls.len() < 65536 {
+                let [w, b, p, n, s, r, q, k] = masks;
+                calls.push([
+                    w,
+                    b,
+                    p,
+                    n,
+                    s,
+                    r,
+                    q,
+                    k,
+                    turn as u64 | ((ep as u64) << 1),
+                    u64::from(kind == 'd'),
+                ]);
+            }
+        }
+        _ => (),
     }
+}
+fn record(white: u64, black: u64, roles: [u64; 5], kind: char) {
     let side = |mask: u64| {
         roles
             .iter()
@@ -44,7 +81,7 @@ pub(super) fn record(white: u64, black: u64, roles: [u64; 5], kind: char) {
 
 // Derived WDL and DTZ answers can depend on a different material class.
 pub(super) fn dependency(board: &Board) {
-    if ENABLED.load(Ordering::Relaxed) {
+    if MODE.load(Ordering::Relaxed) == COVERAGE {
         record(
             board.white().0,
             board.black().0,
@@ -63,13 +100,30 @@ pub(super) fn dependency(board: &Board) {
 // The pawn distance cache survives ucinewgame. Attribute possible promotion
 // lookups even when an earlier game already initialized this pawn square.
 pub(super) fn promotions() {
-    if ENABLED.load(Ordering::Relaxed) {
+    if MODE.load(Ordering::Relaxed) == COVERAGE {
         for i in 1..5 {
             SEEN.lock()
                 .unwrap()
                 .insert((key(1 << (3 * i), 0, 1, 0), 'i'));
         }
     }
+}
+
+/// Send the ordered inputs only after Stockfish has stopped searching.
+/// This mode does not clear memoized answers between moves.
+pub(super) fn report_queries() -> bool {
+    if MODE.load(Ordering::Relaxed) != QUERIES {
+        return false;
+    }
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let _ = write!(out, "tb3coverage queries");
+    for call in CALLS.lock().unwrap().drain(..) {
+        for n in call {
+            let _ = write!(out, " {n:x}");
+        }
+    }
+    let _ = writeln!(out);
+    true
 }
 
 pub(super) fn report() {

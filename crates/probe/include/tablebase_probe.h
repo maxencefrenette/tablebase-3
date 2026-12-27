@@ -40,7 +40,10 @@ Tb3Probe tb3_probe_wdl;
 // Checkmate returns -1. A known WDL does not guarantee a distance.
 Tb3Probe tb3_probe_dtz;
 
-// After the workers stop, print "tb3coverage" and clear recorded material
+// TB3_BENCHMARK=queries retains the native ceiling and buffers the first
+// 65536 probe inputs per search for benchmark-speed. In this mode the next
+// call prints "tb3coverage queries" and the buffered inputs, then drains them.
+// Otherwise, after the workers stop, print "tb3coverage" and clear recorded material
 // keys. The line contains space-separated w: (WDL), d: (DTZ) and i:
 // (internal WDL) keys, including attempted lookups that missed.
 void tb3_coverage(void);

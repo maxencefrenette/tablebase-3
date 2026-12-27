@@ -8,7 +8,7 @@ pub(super) struct Game {
     pub(super) coverage: Vec<String>,
     pub(super) flagged: Option<usize>,
     pub(super) points: usize, // half-points for the assisted side
-    #[serde(skip)]
+    #[serde(default)]
     pub(super) prior: Option<f64>, // assisted expectation in [-1, 1] at the selected trigger
     pub(super) termination: String,
     pub(super) history: String,
@@ -41,6 +41,29 @@ impl Clock {
     }
 }
 
+pub(super) fn terminal(
+    pos: &Chess,
+    assisted: Color,
+    seen: &[Chess],
+) -> Option<(usize, &'static str)> {
+    if pos.is_checkmate() {
+        return Some((if pos.turn() == assisted { 0 } else { 2 }, "mate"));
+    }
+    if pos.is_stalemate() {
+        return Some((1, "stalemate"));
+    }
+    if pos.is_insufficient_material() {
+        return Some((1, "material"));
+    }
+
+    if pos.halfmoves() >= 100 {
+        return Some((1, "50-move"));
+    }
+    if seen.iter().filter(|&p| p == pos).count() >= 2 {
+        return Some((1, "repetition"));
+    }
+    None
+}
 // Never adjudicate a game using WDL or an engine evaluation.
 pub(super) fn play(
     mut engines: [&mut Engine; 2],
@@ -66,23 +89,11 @@ pub(super) fn play(
     );
     let mut seen = Vec::new();
     let (points, termination) = loop {
-        if pos.is_checkmate() {
-            break (if pos.turn() == assisted { 0 } else { 2 }, "mate");
-        }
-        if pos.is_stalemate() {
-            break (1, "stalemate");
-        }
-        if pos.is_insufficient_material() {
-            break (1, "material");
-        }
         if pos.halfmoves() == 0 {
             seen.clear();
         }
-        if pos.halfmoves() >= 100 {
-            break (1, "50-move");
-        }
-        if seen.iter().filter(|&p| p == &pos).count() >= 2 {
-            break (1, "repetition");
+        if let Some(result) = terminal(&pos, assisted, &seen) {
+            break result;
         }
         let enabled = pos.turn() == assisted;
         let engine = &mut engines[usize::from(enabled)];

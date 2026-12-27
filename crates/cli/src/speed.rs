@@ -1,85 +1,122 @@
-//! Random probe throughput, excluding position generation.
-use crate::positions::{material, sample};
-use fastrand::Rng;
-use std::{
-    error::Error,
-    hint::black_box,
-    path::Path,
-    time::{Duration, Instant},
+//! Compare readers with identical Stockfish bitboards. Input preparation,
+//! matching and verification happen outside the timed loops.
+use crate::{
+    Result,
+    benchmark::queries::{self, Input},
+    positions::{material, sample},
 };
+use std::{hint::black_box, path::Path, time::Instant};
 use tablebase_probe::Tablebase;
 
-const HELP: &str = "usage: tablebase-3 benchmark-speed [--table KQvKR] [--probes N]
-    [--dtz] [--tables FILE]
-Sample all native material classes uniformly or choose one with --table.
-Defaults to 1,000,000 probes. Loading and position generation are excluded.
-Use benchmark --help for Stockfish matches.";
+const HELP: &str =
+    "usage: tablebase-3 benchmark-speed [--trace stockfish | --random] [--table NAME]
+       [--dtz] [--tables FILE] [--baseline-tables FILE] [--probes N]
+Default: capture ordered Stockfish calls from up to eight book games, or 128
+sampled roots with --table. Searches use 10 ms per move. --probes caps the
+trace at N calls (default one million). Replay the same calls on both readers.
+--random samples N independent legal boards. Loading and capture are excluded.";
 
-pub fn run(args: &[String], default: &Path) -> Result<(), Box<dyn Error>> {
-    let mut table = None;
-    let mut path = default;
-    let mut distance = false;
-    let mut count = 1_000_000usize;
+fn measure(tb: &Tablebase, batch: &[Input], dtz: bool) -> f64 {
+    let start = Instant::now();
+    for &q in batch {
+        black_box(q.probe(tb, dtz));
+    }
+    start.elapsed().as_secs_f64() * 1e9
+}
+
+pub fn run(args: &[String], default: &Path) -> Result<()> {
+    let (mut table, mut path, mut baseline, mut dtz, mut count, mut mode) =
+        (None, default, None, false, 1_000_000usize, None);
     let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    while let Some(a) = args.next() {
+        match a.as_str() {
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
             }
-            "--dtz" => distance = true,
+            "--table" => table = Some(material(args.next().ok_or(HELP)?)?),
             "--tables" => path = Path::new(args.next().ok_or(HELP)?),
-            "--table" => table = Some(args.next().ok_or(HELP)?.as_str()),
+            "--baseline-tables" => baseline = Some(Path::new(args.next().ok_or(HELP)?)),
             "--probes" => count = args.next().ok_or(HELP)?.parse()?,
+            "--dtz" => dtz = true,
+            "--random" if mode.is_none() => mode = Some(false),
+            "--trace" if mode.is_none() && args.next().map(String::as_str) == Some("stockfish") => {
+                mode = Some(true)
+            }
             _ => return Err(HELP.into()),
         }
     }
     if count == 0 {
         return Err("--probes must be positive".into());
     }
-    let filter = table.map(material).transpose()?;
     let tb = Tablebase::load(path)?;
-    let mut classes = tb.material_classes();
-    if let Some(pieces) = filter {
-        if pieces.len() > tb.max_pieces() {
-            return Err(
-                format!("loaded tablebase covers at most {} pieces", tb.max_pieces()).into(),
-            );
-        }
-        classes = vec![pieces];
+    let old = baseline.map(Tablebase::load).transpose()?;
+    if table.as_ref().is_some_and(|t| t.len() > tb.max_pieces()) {
+        return Err("table exceeds the archive's piece count".into());
     }
-
-    // Repeatable input stream, bounded memory even for long runs.
-    let mut rng = Rng::with_seed(42);
-    let mut batch = Vec::with_capacity(16384);
-    let mut elapsed = Duration::ZERO;
-    let mut remaining = count;
-    let mut hits = 0;
-    while remaining > 0 {
-        batch.clear();
-        for _ in 0..remaining.min(batch.capacity()) {
-            let pieces = &classes[rng.usize(..classes.len())];
-            batch.push(sample(&mut rng, pieces));
+    let trace = mode.unwrap_or(true);
+    let mut rng = fastrand::Rng::with_seed(42);
+    let mut inputs = if trace {
+        if count > 1_000_000 {
+            return Err("trace limit is one million calls".into());
         }
-        remaining -= batch.len();
-        let start = Instant::now();
-        for pos in &batch {
-            hits += usize::from(if distance {
-                black_box(tb.probe_dtz(pos)).is_some()
-            } else {
-                black_box(tb.probe_wdl(pos)).is_ok()
-            });
+        queries::capture(path, table.as_deref(), dtz, count)?
+    } else {
+        Vec::new()
+    };
+    let classes = table.map_or_else(|| tb.material_classes(), |t| vec![t]);
+    let n = if trace { inputs.len() } else { count };
+    let (mut hits, mut prev_hits, mut differences, mut conflicts) =
+        (0usize, 0usize, 0usize, 0usize);
+    let mut times = [[0.; 5]; 2];
+    let mut done = 0;
+    while done < n {
+        if !trace {
+            inputs.clear();
+            for _ in 0..(n - done).min(16384) {
+                let p = &classes[rng.usize(..classes.len())];
+                inputs.push(Input::from_pos(&sample(&mut rng, p)));
+            }
         }
-        elapsed += start.elapsed();
+        for &q in &inputs {
+            let v = q.probe(&tb, dtz);
+            hits += usize::from(v.is_some());
+            if let Some(base) = &old {
+                let w = q.probe(base, dtz);
+                prev_hits += usize::from(w.is_some());
+                differences += usize::from(w != v);
+                conflicts += usize::from(w.is_some() && v.is_some() && w != v);
+            }
+        }
+        let [cur, prev] = &mut times;
+        for (pass, (a, b)) in cur.iter_mut().zip(prev).enumerate() {
+            let elapsed = [a, b];
+            for (i, block) in inputs.chunks(2048).enumerate() {
+                let first = (pass + i) % 2;
+                for j in [first, 1 - first] {
+                    if let Some(t) = [Some(&tb), old.as_ref()][j] {
+                        *elapsed[j] += measure(t, block, dtz);
+                    }
+                }
+            }
+        }
+        done += inputs.len();
     }
-    let seconds = elapsed.as_secs_f64();
+    let [cur, prev] = times.map(|mut a| {
+        a.sort_by(f64::total_cmp);
+        a[2] / n as f64
+    });
     println!(
-        "{} | {} | {count} probes | {hits} hits | {:.3} ms | {:.1} ns/probe | {:.2} M probes/s",
-        table.unwrap_or("native tables"),
-        if distance { "DTZ" } else { "WDL" },
-        seconds * 1e3,
-        seconds * 1e9 / count as f64,
-        count as f64 / seconds / 1e6
+        "{} | {} | {n} probes | {hits} hits | median of 5 warm passes {cur:.1} ns/probe | {:.2} M probes/s",
+        if trace { "Stockfish" } else { "random" },
+        if dtz { "DTZ" } else { "WDL" },
+        1000. / cur
     );
+    if old.is_some() {
+        println!(
+            "Baseline {prev_hits} hits | {prev:.1} ns/probe | time change {:+.2}% | {differences} changed answers including misses | {conflicts} conflicting known answers",
+            100. * (cur / prev - 1.)
+        );
+    }
     Ok(())
 }
