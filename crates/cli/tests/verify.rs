@@ -10,7 +10,9 @@ use shakmaty::{
 use std::{path::Path, time::Instant};
 use tablebase_probe::{
     Tablebase, Wdl,
-    four::{LAYOUTS, Layout, address},
+    dense::{CLASSES, address},
+    index::Indexed,
+    material::Material,
 };
 
 fn with_kings(mut setup: Setup, mut visit: impl FnMut(Chess)) {
@@ -38,14 +40,12 @@ fn with_kings(mut setup: Setup, mut visit: impl FnMut(Chess)) {
     }
 }
 
-fn positions(layout: &Layout, mut visit: impl FnMut(Chess)) {
-    let mat = layout.material;
-    for &[a, b] in &layout.pairs {
+fn positions(mat: Material<2>, mut visit: impl FnMut(Chess)) {
+    for plane in &mat.layout().planes {
         let mut setup = Setup::empty();
-        setup.board.set_piece_at(a, mat.first.of(White));
-        setup
-            .board
-            .set_piece_at(b, mat.second.of(if mat.split { Black } else { White }));
+        for (sq, piece) in plane.extra.into_iter().zip(mat.pieces()) {
+            setup.board.set_piece_at(sq, piece);
+        }
         with_kings(setup, &mut visit);
     }
 }
@@ -141,15 +141,15 @@ fn verify_ep(tb: &Tablebase) {
 }
 
 fn verify_four(tb: &Tablebase, id: usize) -> u64 {
-    let layout = &LAYOUTS[id];
+    let mat = CLASSES[id];
     // A reversible move stays in this material class. Cache observed
     // distances once, without the generator's reverse edges or queue.
-    let mut distances = vec![ABSENT; layout.size() * 4];
-    positions(layout, |pos| {
+    let mut distances = vec![ABSENT; mat.layout().len()];
+    positions(mat, |pos| {
         distances[address(pos.board(), pos.turn()).1] = distance(tb, &pos);
     });
     let mut count = 0;
-    positions(layout, |pos| {
+    positions(mat, |pos| {
         let actual = distances[address(pos.board(), pos.turn()).1];
         let expected = by_moves(tb, &pos, |child| {
             let (material, j) = address(child.board(), child.turn());
@@ -171,12 +171,12 @@ fn verify_native_tables() {
     verify_small(&tb);
     verify_ep(&tb);
     let mut total = 0;
-    for (id, l) in LAYOUTS.iter().enumerate() {
+    for (id, mat) in CLASSES.iter().enumerate() {
         let n = verify_four(&tb, id);
         total += n;
         eprintln!(
-            "{:?} {n} in {:.1}s cumulative",
-            l.material,
+            "{} {n} in {:.1}s cumulative",
+            mat.name(),
             start.elapsed().as_secs_f64()
         );
     }

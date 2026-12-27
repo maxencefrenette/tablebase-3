@@ -12,7 +12,8 @@
 //!
 //! Each section has a zstd-compressed header (models and 16-bit packet
 //! directory), independently decodable rANS streams, and a BLAKE3 digest.
-use super::Material;
+use crate::index::Indexed;
+type Material = crate::material::Material<3>;
 use crate::{Tablebase, Wdl};
 use shakmaty::{Bitboard, Board, Color, Role, attacks};
 use std::{io, sync::Mutex};
@@ -459,7 +460,7 @@ impl Outcomes {
     ) -> Option<(u8, bool)> {
         let half = (i / SIDE) & 1;
         let side = self.sides.get(half)?;
-        let packet = i / super::PLANE + half * mat.layout().planes.len();
+        let packet = i / crate::index::PLANE + half * mat.layout().planes.len();
         let (tag, bytes) = self.directory.packet(data, packet);
         let (tag, king) = unpack(tag);
         let hit = if tag & 10 == 0 {
@@ -530,7 +531,7 @@ impl Outcomes {
             let mut child = board.clone();
             child.discard_piece_at(from);
             child.set_piece_at(to, Role::Pawn.of(turn));
-            let (mat, index) = super::address(&child, !turn);
+            let (mat, index) = crate::index::address::<3>(&child, !turn);
             if self.masks_at(data, cache, mat, index)?.0 == FULL {
                 return Some(true);
             }
@@ -631,7 +632,7 @@ pub(super) fn bare_king(
 impl Outcomes {
     pub fn quiet_result(&self, data: &[u8], i: usize) -> Option<Wdl> {
         debug_assert!(self.bare());
-        match self.directory.packet(data, i / super::PLANE).0 {
+        match self.directory.packet(data, i / crate::index::PLANE).0 {
             0 => Some(Wdl::Draw),
             FULL => Some(Wdl::Win),
             _ => None,

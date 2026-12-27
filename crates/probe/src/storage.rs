@@ -2,8 +2,11 @@
 //! New sections group all king placements into packets. Legacy sections
 //! use two-bit row codes and independent zstd frames.
 //! Mapping the immutable file lets all match workers share its pages.
-use super::{FRAME, IDS, Material, ROW, WDL_FRAME, codec, coordinates};
 use crate::{Tablebase, Wdl, distance};
+use crate::{
+    codec,
+    index::{Indexed, coordinates},
+};
 use memmap2::Mmap;
 use shakmaty::{Board, Chess, Color, Position};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +17,15 @@ use std::{
     path::Path,
     sync::Mutex,
 };
+
+type Material = crate::material::Material<3>;
+
+/// A row fixes all pieces except the normalized black king. Its 64
+/// placements need 16 bytes in the two-bit WDL plane.
+const ROW: usize = 16;
+const WDL_FRAME: usize = 8192;
+/// Number of slots covered by a WDL frame and its matching distance frame.
+const FRAME: usize = 4 * WDL_FRAME;
 
 pub const MAGIC: &[u8; 8] = b"TB5DTZ04";
 const CACHE: usize = 16 * 1024 * 1024 / FRAME;
@@ -94,7 +106,7 @@ pub(crate) fn load(file: &File) -> io::Result<Tablebase> {
             .ok_or_else(invalid)?,
     )?;
     let classes = Material::classes();
-    let mut sections: Vec<Option<Section>> = (0..IDS).map(|_| None).collect();
+    let mut sections: Vec<Option<Section>> = (0..Material::IDS).map(|_| None).collect();
     let mut pos = end;
     while pos < data.len() {
         let id = word(&data, pos).ok_or_else(invalid)?;
@@ -294,7 +306,7 @@ impl Archive {
     }
 
     fn locate(&self, board: &Board, turn: Color) -> Option<(&Section, usize)> {
-        let (mat, p, kings, side) = coordinates(board, turn);
+        let (mat, p, kings, side) = coordinates::<3>(board, turn);
         let section = self.sections.get(mat.id())?.as_ref()?;
         Some((section, mat.layout().index(p, kings, side)))
     }

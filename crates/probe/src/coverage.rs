@@ -1,6 +1,7 @@
 //! Optional, process-wide recording for the one-game-per-worker UCI benchmark.
 //! Keep names and allocation out of the hot path. Each side uses five 3-bit counts.
-use shakmaty::{Board, Color, Piece, Role};
+use crate::material::{key, name};
+use shakmaty::Board;
 use std::{
     collections::BTreeSet,
     io::Write,
@@ -16,40 +17,6 @@ static SEEN: Mutex<BTreeSet<(u32, char)>> = Mutex::new(BTreeSet::new());
 pub(super) fn enable(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     SEEN.lock().unwrap().clear();
-}
-
-fn key(a: u32, b: u32, na: u32, nb: u32) -> u32 {
-    let (a, b) = if (na, a) >= (nb, b) { (a, b) } else { (b, a) };
-    a << 15 | b
-}
-
-fn name(key: u32) -> String {
-    let side = |n: u32| {
-        let mut s = String::from("K");
-        for (i, c) in b"PNBRQ".iter().map(|&b| b as char).enumerate().rev() {
-            s.extend(std::iter::repeat_n(c, ((n >> (3 * i)) & 7) as usize));
-        }
-        s
-    };
-    format!("{}v{}", side(key >> 15), side(key & 32767))
-}
-
-/// Normalize color and piece ordering for benchmark keys (up to seven men).
-pub fn material_name(pieces: &[Piece]) -> String {
-    let side = |color| {
-        pieces
-            .iter()
-            .filter(|p| p.color == color && p.role != Role::King)
-            .map(|p| 1u32 << (3 * (p.role as u32 - 1)))
-            .sum()
-    };
-    let count = |color| pieces.iter().filter(|p| p.color == color).count() as u32;
-    name(key(
-        side(Color::White),
-        side(Color::Black),
-        count(Color::White),
-        count(Color::Black),
-    ))
 }
 
 #[inline]
@@ -113,24 +80,4 @@ pub(super) fn report() {
     }
     let _ = writeln!(out);
     let _ = out.flush();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn names() {
-        use shakmaty::{Color::*, Role::*};
-        assert_eq!(
-            material_name(&[
-                Pawn.of(Black),
-                Rook.of(Black),
-                Pawn.of(Black),
-                Pawn.of(White),
-                Rook.of(White)
-            ]),
-            "KRPPvKRP"
-        );
-        assert_eq!(material_name(&[Knight.of(White), Queen.of(Black)]), "KQvKN");
-    }
 }

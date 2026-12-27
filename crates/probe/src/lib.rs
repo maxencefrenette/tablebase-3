@@ -13,13 +13,17 @@ use std::{
 };
 
 mod coverage;
-pub use coverage::material_name;
+pub use material::material_name;
+pub mod codec;
+pub mod dense;
 mod distance;
 pub mod ffi;
-pub mod five;
-pub mod four;
-mod kpk;
-use kpk::probe_kpk;
+pub mod index;
+pub mod material;
+pub mod rules;
+pub mod storage;
+use material::Material;
+use rules::probe_kpk;
 
 /// Outcome for the side to move under perfect play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +40,9 @@ pub const BYTES: usize = (10 + 10) * BLOCK / 8;
 
 /// Native WDL tables with optional distances.
 pub struct Tablebase {
-    archive: Option<five::storage::Archive>,
+    archive: Option<storage::Archive>,
     bits: Vec<u8>,
-    four: four::Four,
+    four: dense::Dense,
     distances: Option<distance::Distances>,
 }
 
@@ -48,10 +52,31 @@ impl Tablebase {
         assert_eq!(bits.len(), BYTES);
         Self {
             bits,
-            four: four::Four::default(),
+            four: dense::Dense::default(),
             distances: None,
             archive: None,
         }
+    }
+
+    /// One representative of each supported material class, including implicit draws.
+    pub fn material_classes(&self) -> Vec<Vec<shakmaty::Piece>> {
+        let mut classes = vec![Material::new([]).with_kings()];
+        classes.extend(
+            Material::<1>::classes()
+                .into_iter()
+                .map(Material::with_kings),
+        );
+        classes.extend(
+            dense::CLASSES
+                .iter()
+                .take(self.four.0.len())
+                .copied()
+                .map(Material::with_kings),
+        );
+        if let Some(a) = &self.archive {
+            classes.extend(a.classes().map(Material::with_kings));
+        }
+        classes
     }
 
     pub fn max_pieces(&self) -> usize {
@@ -85,8 +110,8 @@ impl Tablebase {
         let mut input = fs::File::open(path)?;
         let mut file = vec![0; 8];
         input.read_exact(&mut file)?;
-        if file == five::MAGIC {
-            return five::storage::load(&input);
+        if file == storage::MAGIC {
+            return storage::load(&input);
         }
         input.read_to_end(&mut file)?;
         if let Some(frame) = file.strip_prefix(distance::MAGIC) {
@@ -107,9 +132,9 @@ impl Tablebase {
             }
         };
         let four = if has_four && file.len() >= offset {
-            four::Four::load(&file[offset..])?
+            dense::Dense::load(&file[offset..])?
         } else if !has_four && file.len() == offset {
-            four::Four::default()
+            dense::Dense::default()
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -143,7 +168,7 @@ impl Tablebase {
         if pos.board().occupied().count() > self.max_pieces() {
             return Err("position exceeds loaded tablebase size");
         }
-        four::with_ep(pos, |child| {
+        rules::with_ep(pos, |child| {
             if child.board().occupied() != board.occupied() {
                 coverage::dependency(child.board());
             }

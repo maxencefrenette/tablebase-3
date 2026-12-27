@@ -1,27 +1,21 @@
-//! Retrograde analysis for five men. A pawn arrangement is one independent
-//! reversible graph. Count exits once, then generate predecessors on demand.
-mod encode;
+//! Solve a material class one reversible pawn arrangement at a time.
+//! Captures use the base, promotions the previous layer, and pushes the solved prefix.
+use super::*;
 use shakmaty::{
     Bitboard, CastlingMode, Chess,
-    Color::{Black, White},
+    Color::*,
     Position,
-    Role::{Bishop, King, Knight, Pawn, Queen, Rook},
+    Role::{King, Pawn},
     Setup, Square, attacks,
 };
-use std::{
-    fs::{self, File},
-    io::{self, Write},
-    path::Path,
-    time::Instant,
-};
 use tablebase_probe::{
-    Tablebase, Wdl,
-    five::{IDS, Layout, Material, PLANE, Plane, address, offset, transform},
+    Wdl,
+    index::{Layout, Plane, address, canonical, offset, transform},
 };
 
 // 0 draw, 1 mate, 2*n win in n, 2*n+1 loss in n. Unreachable squares
 // remain available as don't-cares to the final encoder.
-const ILLEGAL: u8 = 255;
+pub(super) const ILLEGAL: u8 = 255;
 const DRAW_ESCAPE: u8 = 255;
 
 fn code_wdl(v: u8) -> Wdl {
@@ -33,57 +27,27 @@ fn code_wdl(v: u8) -> Wdl {
     }
 }
 
-fn dependencies(m: Material) -> Vec<Material> {
-    let mut out = Vec::new();
-    for i in 0..m.pawns() {
-        for role in [Queen, Rook, Bishop, Knight] {
-            let mut p = m.0;
-            p[i].role = role;
-            let other = Material::new(p);
-            if !out.contains(&other) {
-                out.push(other)
-            }
-        }
-    }
-    out
-}
-
-fn pack_wdl(values: &[u8]) -> Vec<u8> {
-    values
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| {
-            let mut bits = 0;
-            for (j, &v) in chunk.iter().enumerate() {
-                bits |= match v {
-                    0 => 0,
-                    _ => 1 + (v & 1),
-                } << (2 * j);
-            }
-            bits
-        })
-        .collect()
-}
-
-struct Exits<'a> {
+struct Exits<'a, const N: usize> {
     tb: &'a Tablebase,
     prefix: &'a [u8],
-    mat: Material,
+    mat: Material<N>,
     promotions: &'a [Vec<u8>],
 }
 
-impl Exits<'_> {
+impl<const N: usize> Exits<'_, N>
+where
+    Material<N>: Indexed<N>,
+{
     fn child(&self, pos: &Chess) -> Wdl {
-        tablebase_probe::four::with_ep(pos, |child| {
-            if child.board().occupied().count() < 5 {
+        tablebase_probe::rules::with_ep(pos, |child| {
+            if child.board().occupied().count() < N + 2 {
                 return self.tb.probe_wdl(child);
             }
             let (mat, i) = address(child.board(), child.turn());
             Ok(if mat == self.mat {
                 code_wdl(self.prefix[i])
             } else {
-                tablebase_probe::four::read(&self.promotions[mat.id()], i)
+                dense::read(&self.promotions[mat.id()], i)
             })
         })
         .unwrap()
@@ -94,8 +58,11 @@ impl Exits<'_> {
 // copies. All others have eight. A reverse edge from orbit B to orbit A
 // removes |B|/4 replies out of |A|/4 times the forward degree. This also
 // accounts for several different moves that reach the same canonical child.
-fn weight(plane: Plane, kings: [Square; 2]) -> u8 {
-    if plane.mirror != 0 && kings == kings.map(|s| transform(s, plane.mirror)) {
+fn weight<const N: usize>(plane: Plane<N>, kings: [Square; 2]) -> u8 {
+    if [4, 7]
+        .into_iter()
+        .any(|t| plane.symmetries & (1 << t) != 0 && kings == kings.map(|s| transform(s, t)))
+    {
         1
     } else {
         2
@@ -112,7 +79,10 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
-    fn seed(&mut self, i: usize, exits: &Exits, pos: &Chess, weight: u8) {
+    fn seed<const N: usize>(&mut self, i: usize, exits: &Exits<N>, pos: &Chess, weight: u8)
+    where
+        Material<N>: Indexed<N>,
+    {
         let moves = pos.legal_moves();
         if moves.is_empty() {
             if pos.is_check() {
@@ -200,7 +170,13 @@ impl Graph<'_> {
         self.next.push(i as u32);
     }
 
-    fn solve(&mut self, mat: Material, layout: &Layout, start: usize, group: &[Plane]) {
+    fn solve<const N: usize>(
+        &mut self,
+        mat: Material<N>,
+        layout: &Layout<N>,
+        start: usize,
+        group: &[Plane<N>],
+    ) {
         // The first reversible wave propagates mates. Unresolved positions
         // after 100 plies cannot force a reset or mate before the claim.
         for _ in 0..100 {
@@ -222,10 +198,10 @@ impl Graph<'_> {
                 for from in attacks::king_attacks(kings[king]) & !occ {
                     let mut prev = kings;
                     prev[king] = from;
-                    let j = i / PLANE * PLANE + offset(prev, side, plane.mirror);
+                    let j = i / PLANE * PLANE + offset(prev, side, plane.symmetries);
                     self.visit(j, child, weight);
                 }
-                for (j, piece) in mat.0.into_iter().enumerate() {
+                for (j, piece) in mat.pieces().into_iter().enumerate() {
                     if piece.role == Pawn || piece.color != side {
                         continue;
                     }
@@ -246,9 +222,13 @@ impl Graph<'_> {
     }
 }
 
-fn positions(mat: Material, plane: Plane, mut f: impl FnMut(usize, [Square; 2], Chess)) {
+fn positions<const N: usize>(
+    mat: Material<N>,
+    plane: Plane<N>,
+    mut f: impl FnMut(usize, [Square; 2], Chess),
+) {
     let mut setup = Setup::empty();
-    for (s, p) in plane.extra.into_iter().zip(mat.0) {
+    for (s, p) in plane.extra.into_iter().zip(mat.pieces()) {
         setup.board.set_piece_at(s, p);
     }
     for white in Square::ALL {
@@ -261,7 +241,7 @@ fn positions(mat: Material, plane: Plane, mut f: impl FnMut(usize, [Square; 2], 
                 continue;
             }
             let kings = [white, black];
-            if plane.mirror != 0 && kings > kings.map(|s| transform(s, plane.mirror)) {
+            if kings != canonical(kings, plane.symmetries) {
                 continue;
             }
             setup.board.set_piece_at(black, King.of(Black));
@@ -277,12 +257,15 @@ fn positions(mat: Material, plane: Plane, mut f: impl FnMut(usize, [Square; 2], 
     }
 }
 
-fn solve(
-    mat: Material,
+pub(super) fn solve<const N: usize>(
+    mat: Material<N>,
     tb: &Tablebase,
     promotions: &[Vec<u8>],
     pushes: bool,
-) -> (Vec<u8>, Vec<u64>) {
+) -> (Vec<u8>, Vec<u64>)
+where
+    Material<N>: Indexed<N>,
+{
     let layout = mat.layout();
     let np = mat.pawns();
     let mut data = vec![ILLEGAL; layout.len()];
@@ -326,7 +309,14 @@ fn solve(
 // Check forward moves independently of the predecessor enumeration, wave
 // order and symmetry weights. A finite win/loss must descend to a terminal
 // or a zeroing move; at the horizon, a further reversible ply is a draw.
-fn check(data: &[u8], mat: Material, tb: &Tablebase, promotions: &[Vec<u8>]) {
+pub(super) fn check<const N: usize>(
+    data: &[u8],
+    mat: Material<N>,
+    tb: &Tablebase,
+    promotions: &[Vec<u8>],
+) where
+    Material<N>: Indexed<N>,
+{
     let exits = Exits {
         tb,
         mat,
@@ -381,124 +371,6 @@ fn check(data: &[u8], mat: Material, tb: &Tablebase, promotions: &[Vec<u8>]) {
                 .count()
         );
     }
-}
-
-// Replace holes with the preceding value within the same side to move.
-// Only legal positions can be probed. This removes most noise from checks,
-// adjacent kings and occupied squares without storing a legality bitmap.
-fn fill(plane: &mut [u8]) {
-    for half in plane.chunks_mut(PLANE / 2) {
-        let mut prev = half.iter().copied().find(|&v| v != ILLEGAL).unwrap_or(0);
-        for x in half {
-            if *x == ILLEGAL { *x = prev } else { prev = *x }
-        }
-    }
-}
-
-// Reserve distances for all classes that reach the 100-ply horizon,
-// frequent endings and difficult conversions. All other classes retain WDL.
-// KQQvKQ needs a way out of repeated checks after both sides promote.
-const DTZ: &[&str] = &[
-    "KBBvKB", "KBBvKN", "KBBvKP", "KBBvKQ", "KBBvKR", "KBNvKB", "KBNvKN", "KBNvKQ", "KBNvKR",
-    "KBPvKB", "KBPvKN", "KBPvKP", "KBPvKR", "KNNvKB", "KNNvKN", "KNNvKP", "KNNvKQ", "KNNvKR",
-    "KNPvKB", "KNPvKN", "KNPvKP", "KNPvKR", "KPPvKB", "KPPvKN", "KPPvKP", "KPPvKQ", "KPPvKR",
-    "KQBvKQ", "KQNvKQ", "KQPvKP", "KQPvKQ", "KQQvKQ", "KQRvKQ", "KQRvKR", "KRBvKB", "KRBvKN",
-    "KRBvKQ", "KRBvKR", "KRNvKQ", "KRNvKR", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
-];
-
-struct Solved {
-    section: Vec<u8>,
-    promotions: Vec<u8>,
-}
-
-fn build(tb: &Tablebase, mat: Material, last: &[Vec<u8>]) -> io::Result<Solved> {
-    let start = Instant::now();
-    let mut promotions = vec![Vec::new(); IDS];
-    for m in dependencies(mat) {
-        let n = m.layout().len() / 4;
-        let bytes = zstd::bulk::decompress(&last[m.id()], n)?;
-        assert_eq!(bytes.len(), n);
-        promotions[m.id()] = bytes;
-    }
-    let name = mat.name();
-    let dtz = DTZ.contains(&name.as_str());
-    let (mut data, resets) = solve(mat, tb, &promotions, encode::pawn_rule(mat, dtz));
-    check(&data, mat, tb, &promotions);
-    drop(promotions);
-    let mut section = Vec::new();
-    encode::wdl(&data, &resets, mat, dtz, &mut section)?;
-    drop(resets);
-    if dtz {
-        encode::distances(&data, mat, &mut section)?;
-    }
-    // Promotions in the next layer need a cheap, transient dense index.
-    fill(&mut data);
-    let promotions = zstd::bulk::compress(&pack_wdl(&data), 1)?;
-    let len = section.len();
-    eprintln!(
-        "{name} {len} bytes in {:.1}s",
-        start.elapsed().as_secs_f64()
-    );
-    Ok(Solved {
-        section,
-        promotions,
-    })
-}
-
-/// Write the four-man base and all five-man material classes. Only
-/// the preceding pawn-count layer is needed as a promotion dependency.
-/// Keep that layer compressed in RAM and publish sections in a stable order.
-pub fn generate_five(base: &Path, path: &Path, jobs: usize) -> io::Result<()> {
-    if jobs == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "jobs must be positive",
-        ));
-    }
-    let tb = Tablebase::load(base)?;
-    let base = fs::read(base)?;
-    let mut file = File::create_new(path)?;
-    file.write_all(tablebase_probe::five::MAGIC)?;
-    file.write_all(&(base.len() as u32).to_le_bytes())?;
-    file.write_all(&base)?;
-    // The four-man file is also embedded in the archive. Reserve space
-    // for both copies and any standalone three-man file in the data folder.
-    let three = path
-        .with_file_name("3man.wdl")
-        .metadata()
-        .map_or(0, |m| m.len());
-    let smaller = base.len() as u64 + three;
-    let mut size = 12 + base.len() as u64;
-    let classes = Material::classes();
-    let mut last = vec![Vec::new(); IDS];
-    for layer in classes.chunk_by(|a, b| a.pawns() == b.pawns()) {
-        let mut next = vec![Vec::new(); IDS];
-        for batch in layer.chunks(jobs) {
-            let results = std::thread::scope(|s| {
-                let tasks: Vec<_> = batch
-                    .iter()
-                    .map(|m| s.spawn(|| build(&tb, *m, &last)))
-                    .collect();
-                tasks
-                    .into_iter()
-                    .map(|h| h.join().unwrap())
-                    .collect::<io::Result<Vec<_>>>()
-            })?;
-            for (&mat, result) in batch.iter().zip(results) {
-                next[mat.id()] = result.promotions;
-                size += result.section.len() as u64;
-                if size + smaller >= 1_000_000_000 {
-                    return Err(io::Error::other("generated tables would reach 1 GB"));
-                }
-                // Extending first keeps APFS from reserving extra blocks
-                // beyond the end of a large sequential write.
-                file.set_len(size)?;
-                file.write_all(&result.section)?;
-            }
-        }
-        last = next;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

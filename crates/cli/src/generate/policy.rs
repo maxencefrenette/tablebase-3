@@ -1,0 +1,83 @@
+//! Per-class choices for compressed sections. The reader follows the flags
+//! in each section, so tuning these defaults does not change old files.
+use shakmaty::{Color::*, Role::*};
+use tablebase_probe::material::Material;
+
+// Reserve distances for all classes that reach the 100-ply horizon,
+// frequent endings and difficult conversions. All other classes retain WDL.
+// KQQvKQ needs a way out of repeated checks after both sides promote.
+const DTZ: &[&str] = &[
+    "KBBvKB", "KBBvKN", "KBBvKP", "KBBvKQ", "KBBvKR", "KBNvKB", "KBNvKN", "KBNvKQ", "KBNvKR",
+    "KBPvKB", "KBPvKN", "KBPvKP", "KBPvKR", "KNNvKB", "KNNvKN", "KNNvKP", "KNNvKQ", "KNNvKR",
+    "KNPvKB", "KNPvKN", "KNPvKP", "KNPvKR", "KPPvKB", "KPPvKN", "KPPvKP", "KPPvKQ", "KPPvKR",
+    "KQBvKQ", "KQNvKQ", "KQPvKP", "KQPvKQ", "KQQvKQ", "KQRvKQ", "KQRvKR", "KRBvKB", "KRBvKN",
+    "KRBvKQ", "KRBvKR", "KRNvKQ", "KRNvKR", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
+];
+
+#[derive(Clone, Copy)]
+pub(super) struct Policy {
+    pub sides: usize,
+    pub king_rule: bool,
+    pub pawn_rule: bool,
+    pub dtz_tile_budget: Option<u32>,
+}
+
+impl Policy {
+    pub fn for_material<const N: usize>(mat: Material<N>) -> Self {
+        let dtz = DTZ.contains(&mat.name().as_str());
+        let bare = mat.pieces().iter().all(|p| p.color == White);
+        // Keep rook endings in a single lookup. In minor-piece endings a
+        // pawn advance can replace a stored win with a loss-mask lookup.
+        let rooks = mat.pieces().iter().filter(|p| p.role == Rook).count();
+        Self {
+            sides: if bare && !dtz { 1 } else { 2 },
+            king_rule: dtz && rooks < 2,
+            pawn_rule: dtz
+                && mat.pawns() != 0
+                && !mat.pieces().iter().any(|p| matches!(p.role, Rook | Queen)),
+            dtz_tile_budget: dtz.then(|| tile_budget(mat)),
+        }
+    }
+}
+
+// The costly case is a long sequence of non-zeroing replies on
+// both sides, especially with major pieces. In pawn endings a reset
+// often resolves the probe before any child distances are needed.
+fn tile_budget<const N: usize>(mat: Material<N>) -> u32 {
+    let major = |color| {
+        mat.pieces()
+            .iter()
+            .any(|p| p.color == color && matches!(p.role, Rook | Queen))
+    };
+    if mat.pieces().contains(&Pawn.of(Black)) {
+        1536
+    } else if major(White) && major(Black) {
+        224
+    } else if mat.pieces().contains(&Rook.of(White)) {
+        384
+    } else {
+        1024
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn class_overrides() {
+        let classes = Material::<3>::classes();
+        let policy =
+            |name: &str| Policy::for_material(*classes.iter().find(|m| m.name() == name).unwrap());
+        assert_eq!(
+            classes
+                .iter()
+                .filter(|&&m| Policy::for_material(m).dtz_tile_budget.is_some())
+                .count(),
+            DTZ.len()
+        );
+        assert_eq!(policy("KQQQvK").sides, 1);
+        assert!(policy("KPPvKB").pawn_rule);
+        assert!(!policy("KRPvKR").king_rule);
+        assert_eq!(policy("KQQvKQ").dtz_tile_budget, Some(224));
+    }
+}

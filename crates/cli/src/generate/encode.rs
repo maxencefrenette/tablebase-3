@@ -1,7 +1,9 @@
 //! Train one entropy model per material and side to move. All predictions
 //! are lossless: a packet records the differences needed on legal squares.
+use super::policy::Policy;
 use std::io;
-use tablebase_probe::five::{Material, codec::*};
+use tablebase_probe::{codec::*, index::Indexed};
+type Material = tablebase_probe::material::Material<3>;
 
 #[derive(Clone, Copy)]
 struct Symbol {
@@ -336,7 +338,7 @@ fn packet(
     let values = &data[number * SIDE..][..SIDE];
     let resets = &resets[number * 64..];
     let side = number % 2;
-    let king = if flags & KING != 0 && mat.layout().planes[number / 2].mirror == 0 {
+    let king = if flags & KING != 0 && mat.layout().planes[number / 2].symmetries == 0 {
         by_king(&data[(number ^ 1) * SIDE..][..SIDE], side)
     } else {
         [0; 64]
@@ -396,7 +398,7 @@ fn packet(
     }
 }
 
-fn choose(data: &[u8], resets: &[u64], mat: Material, side: usize, dtz: bool) -> (u8, Prices) {
+fn choose(data: &[u8], resets: &[u64], mat: Material, side: usize, policy: Policy) -> (u8, Prices) {
     let mut best = f64::INFINITY;
     let mut winner = (0, Histogram::new(0));
     let mut tokens = Tokens::default();
@@ -411,17 +413,15 @@ fn choose(data: &[u8], resets: &[u64], mat: Material, side: usize, dtz: bool) ->
         KING | CAPTURES,
         KING | CAPTURES | TRANSPOSE,
     ] {
-        // Both rooks generate many queries. Keep the result in one
-        // packet even when a second lookup could save a few bytes.
-        let rooks = mat
-            .0
-            .iter()
-            .filter(|p| p.role == shakmaty::Role::Rook)
-            .count();
-        if (!dtz || rooks >= 2) && flags & KING != 0 {
+        if !policy.king_rule && flags & KING != 0 {
             continue;
         }
-        let flags = flags | if dtz { LOSS_FIRST } else { 0 };
+        let flags = flags
+            | if policy.dtz_tile_budget.is_some() {
+                LOSS_FIRST
+            } else {
+                0
+            };
         let mut freq = Histogram::new(WDL_MODELS);
         let mut cost = 0.;
         for i in (0..count).step_by(count.div_ceil(512)) {
@@ -447,29 +447,31 @@ fn choose(data: &[u8], resets: &[u64], mat: Material, side: usize, dtz: bool) ->
     (winner.0, Prices::learn(winner.1))
 }
 
-// In minor-piece and pawn endings, omitting wins by a single pawn
-// advance pays for the extra loss-mask lookup. A major piece shifts the
-// tradeoff toward direct answers.
-pub(super) fn pawn_rule(mat: Material, dtz: bool) -> bool {
-    use shakmaty::Role::{Queen, Rook};
-    dtz && mat.pawns() != 0 && !mat.0.iter().any(|p| matches!(p.role, Rook | Queen))
+pub(super) fn section(
+    mat: Material,
+    policy: Policy,
+    data: &[u8],
+    resets: &[u64],
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    wdl(data, resets, mat, policy, &mut out)?;
+    if let Some(budget) = policy.dtz_tile_budget {
+        distances(data, mat, budget, &mut out)?;
+    }
+    Ok(out)
 }
 
-pub(super) fn wdl(
+fn wdl(
     data: &[u8],
     resets: &[u64],
     mat: Material,
-    dtz: bool,
+    policy: Policy,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     let mut packs = Packets::default();
-    let bare = mat.0.iter().all(|p| p.color == shakmaty::Color::White);
-    for side in 0..2 {
-        if side == 1 && bare && !dtz {
-            break;
-        }
-        let (flags, prices) = choose(data, resets, mat, side, dtz);
-        let pushes = pawn_rule(mat, dtz) && flags & CAPTURES != 0;
+    for side in 0..policy.sides {
+        let (flags, prices) = choose(data, resets, mat, side, policy);
+        let pushes = policy.pawn_rule && flags & CAPTURES != 0;
         packs.header.push(flags | if pushes { PUSH } else { 0 });
         let mut freq = Histogram::new(WDL_MODELS);
         let mut tokens = Tokens::default();
@@ -534,27 +536,6 @@ fn group(counts: &[Counts]) -> (Vec<u8>, Histogram) {
     (keys, groups)
 }
 
-// The costly case is a long sequence of non-zeroing replies on
-// both sides, especially with major pieces. In pawn endings a reset
-// often resolves the probe before any child distances are needed.
-fn tile_budget(mat: Material) -> u32 {
-    use shakmaty::{Color::*, Role::*};
-    let major = |color| {
-        mat.0
-            .iter()
-            .any(|p| p.color == color && matches!(p.role, Rook | Queen))
-    };
-    if mat.0.contains(&Pawn.of(Black)) {
-        1536
-    } else if major(White) && major(Black) {
-        224
-    } else if mat.0.contains(&Rook.of(White)) {
-        384
-    } else {
-        1024
-    }
-}
-
 fn loss_packet(data: &[u8], threshold: u32) -> (u8, Plane) {
     let mut rows = [0u64; 64];
     let mut tag = 0;
@@ -596,10 +577,10 @@ fn visit_tile(
     .unwrap();
 }
 
-pub(super) fn distances(data: &[u8], mat: Material, out: &mut Vec<u8>) -> io::Result<()> {
+fn distances(data: &[u8], mat: Material, budget: u32, out: &mut Vec<u8>) -> io::Result<()> {
     // Count once, then encode one tile at a time. Keeping every intermediate
     // symbol and context would cost up to 800 MB per generation worker.
-    let budget = tile_budget(mat);
+
     let mut counts = vec![[0; SYMBOLS]; KEYS];
     for part in data.as_chunks::<SIDE>().0 {
         let (tag, rows) = loss_packet(part, budget);

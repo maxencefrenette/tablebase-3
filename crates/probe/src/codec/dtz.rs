@@ -1,6 +1,7 @@
 //! Encode just the losing squares. Nearby king placements predict both
 //! the distance itself and the distribution of the remaining errors.
 use super::{Decoder, Directory, Material, Models, Plane, SIDE, invalid};
+use crate::index::Indexed;
 use shakmaty::{Bitboard, Color::*, Role, Square, attacks};
 use std::io;
 
@@ -242,9 +243,9 @@ pub(crate) fn legal_losses(mat: Material, packet: usize, raw: &Plane, transpose:
                 }
             }
         }
-        if plane.mirror != 0 {
+        if plane.symmetries != 0 {
             for bk in targets {
-                if [wk, bk] > [wk, bk].map(|s| super::super::transform(s, plane.mirror)) {
+                if [wk, bk] > crate::index::canonical([wk, bk], plane.symmetries) {
                     targets ^= bk;
                 }
             }
@@ -492,7 +493,7 @@ mod tests {
         ] {
             let mat = Material::new(pieces);
             let planes = &mat.layout().planes;
-            let symmetric = planes.iter().position(|p| p.mirror != 0).unwrap_or(0);
+            let symmetric = planes.iter().position(|p| p.symmetries != 0).unwrap_or(0);
             for idx in [symmetric, planes.len() / 3] {
                 let plane = planes[idx];
                 let mut setup = Setup::empty();
@@ -506,8 +507,7 @@ mod tests {
                         setup.board.set_piece_at(wk, King.of(White));
                         for bk in !setup.board.occupied() {
                             let pair = [wk, bk];
-                            if pair > pair.map(|s| super::super::super::transform(s, plane.mirror))
-                            {
+                            if pair > crate::index::canonical(pair, plane.symmetries) {
                                 continue;
                             }
                             setup.board.set_piece_at(bk, King.of(Black));

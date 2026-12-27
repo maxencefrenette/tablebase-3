@@ -3,8 +3,10 @@
 //! Draws have distance zero. Mates take zero further plies internally.
 use super::{
     BYTES, Tablebase, Wdl,
-    four::{self, LAYOUTS},
+    dense::{self, CLASSES},
     index,
+    index::Indexed,
+    material::ROLES,
 };
 use shakmaty::{Board, Chess, Color, Position};
 use std::{
@@ -86,8 +88,8 @@ pub(super) fn load(frame: &[u8]) -> io::Result<Tablebase> {
     let sliders = read(BYTES * 8)?;
     let mut tables = Vec::new();
     let mut losses = Vec::new();
-    for layout in LAYOUTS.iter() {
-        let wdl = read(layout.size())?;
+    for mat in CLASSES.iter() {
+        let wdl = read(mat.layout().len() / 4)?;
         let count = wdl.iter().map(|b| (b & 0xaa).count_ones() as usize).sum();
         losses.push(read(count)?);
         tables.push(wdl);
@@ -155,12 +157,12 @@ impl Tablebase {
             let plies = if let Some(i) = index(board, turn) {
                 data.sliders[i]
             } else {
-                let (pawn, slot) = super::kpk::distance_key(board, turn)?;
+                let (pawn, slot) = crate::rules::kpk::distance_key(board, turn)?;
                 if pawn.to_usize() >= 48 {
                     crate::coverage::promotions();
                 }
-                let distances =
-                    data.pawn[pawn.to_usize()].get_or_init(|| super::kpk::distances(self, pawn));
+                let distances = data.pawn[pawn.to_usize()]
+                    .get_or_init(|| crate::rules::kpk::distances(self, pawn));
                 distances[slot]
             };
             return Some(if wdl == Wdl::Win {
@@ -224,7 +226,7 @@ impl Tablebase {
         if board.occupied().count() == 5 {
             return self.archive.as_ref()?.loss_plies(board, turn);
         }
-        let (id, i) = four::address(board, turn);
+        let (id, i) = dense::address(board, turn);
         Some(data.four[id].get(&self.four.0[id], i))
     }
 }
@@ -237,7 +239,7 @@ impl Tablebase {
         for (i, pieces) in classes.iter().take_while(|p| p.len() <= 4).enumerate() {
             let name = super::material_name(pieces);
             let (wdl, dtz) = if pieces.len() == 4 {
-                let id = i - (four::ROLES.len() + 1);
+                let id = i - (ROLES.len() + 1);
                 (
                     self.four.0[id].as_slice(),
                     self.distances.as_ref().map(|d| d.four[id].plies.as_slice()),

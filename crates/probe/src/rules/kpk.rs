@@ -1,6 +1,6 @@
 //! Exact KPvK rules, normalized to a white pawn. Only the defending king
 //! can move for Black, so one pass over its destinations suffices.
-use super::*;
+use crate::*;
 use shakmaty::{
     Bitboard,
     attacks::{king_attacks, pawn_attacks},
@@ -34,7 +34,7 @@ const RANKS: [[Bitboard; 8]; 8] = bands(255, 8);
 /// supplies a legal position consisting only of kings and pawns.
 /// Returns None for material other than one pawn and one king per side.
 #[inline]
-pub(super) fn probe_kpk(
+pub(crate) fn probe_kpk(
     white: Bitboard,
     black: Bitboard,
     pawns: Bitboard,
@@ -258,7 +258,7 @@ fn wins(p: Square, w: Square, b: Square) -> bool {
 // WDL remains entirely rule-based. To choose moves, solve just the king
 // maneuvers for the current pawn square, once in memory. A winning push
 // terminates this graph, so no other pawn square's distances are needed.
-pub(super) fn distance_key(board: &Board, turn: Color) -> Option<(Square, usize)> {
+pub(crate) fn distance_key(board: &Board, turn: Color) -> Option<(Square, usize)> {
     let pawn = board.pawns().single_square()?;
     let side = board.color_at(pawn)?;
     let flip =
@@ -276,7 +276,7 @@ fn distance_index(pos: &Chess) -> usize {
     (k(White) * 64 + k(Black)) * 2 + usize::from(pos.turn() == Black)
 }
 
-pub(super) fn distances(tb: &Tablebase, pawn: Square) -> Vec<u8> {
+pub(crate) fn distances(tb: &Tablebase, pawn: Square) -> Vec<u8> {
     use shakmaty::{CastlingMode, Setup};
     use std::collections::VecDeque;
     const N: usize = 64 * 64 * 2;
