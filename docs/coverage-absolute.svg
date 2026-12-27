@@ -13,22 +13,16 @@
 <path d="M60 82H458" stroke="#d4dfea"/><text x="51" y="86" text-anchor="end" font-size="13">1T</text>
 <g text-anchor="middle" font-size="14">
 <rect x="76" y="244.28" width="48" height="47.72" rx="3" fill="#087c75"/>
-<text x="100" y="235.28" font-weight="700">3.90M</text>
 <text x="100" y="319">3-man</text></g>
 <g text-anchor="middle" font-size="14">
 <rect x="156" y="171.59" width="48" height="120.41" rx="3" fill="#087c75"/>
-<text x="180" y="162.59" font-weight="700">1.03B</text>
 <text x="180" y="319">4-man</text></g>
 <g text-anchor="middle" font-size="14">
 <rect x="236" y="104.25" width="48" height="187.75" rx="3" fill="#087c75"/>
-<text x="260" y="95.25" font-weight="700">181B</text>
 <text x="260" y="319">5-man</text></g>
 <g text-anchor="middle" font-size="14">
-<rect x="316" y="117.83" width="48" height="174.17" rx="3" fill="#cd6018"/>
-<text x="340" y="108.83" font-weight="700">63.9B</text>
+<rect x="316" y="117.83" width="48" height="174.17" rx="3" fill="#087c75"/>
 <text x="340" y="319">6-man</text></g>
-<g text-anchor="middle" font-size="14">
-<text x="420" y="283" font-weight="700">0</text>
-<text x="420" y="319">7-men</text></g>
+<text x="420" y="319" text-anchor="middle" font-size="14">7-men</text>
 </g>
 </svg>

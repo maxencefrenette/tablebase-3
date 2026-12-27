@@ -125,51 +125,31 @@ fn chart(data: &[Coverage], relative: bool) -> String {
     }
     for (i, c) in data.iter().enumerate() {
         let ratio = c.covered / c.total;
-        let (height, label) = if relative {
-            let pct = 100. * ratio;
-            (
-                210. * ratio,
-                if ratio == 0. || ratio == 1. {
-                    format!("{pct:.0}%")
-                } else {
-                    format!("{pct:.2}%")
-                },
-            )
+        let height = if relative {
+            210. * ratio
+        } else if c.covered > 0. {
+            ((c.covered.log10() - 5.) * 30.).max(0.)
         } else {
-            let h = if c.covered > 0. {
-                ((c.covered.log10() - 5.) * 30.).max(0.)
-            } else {
-                0.
-            };
-            (h, compact(c.covered))
+            0.
         };
         let x = 100 + 80 * i;
         let y = 292. - height;
-        let fill = if ratio == 1. { "#087c75" } else { "#cd6018" };
         writeln!(
             svg,
             r##"<g text-anchor="middle" font-size="14">
-<rect x="{}" y="{y:.2}" width="48" height="{height:.2}" rx="3" fill="{fill}"/>
-<text x="{x}" y="{:.2}" font-weight="700">{label}</text>
+<rect x="{}" y="{y:.2}" width="48" height="{height:.2}" rx="3" fill="#087c75"/>
 <text x="{x}" y="319">{}-man</text></g>"##,
             x - 24,
-            y - 9.,
             i + 3
         )
         .unwrap();
     }
-    // The reader has no WDL representation beyond six pieces. Log(0)
-    // is undefined, so show a label at the baseline without a bar.
-    let zero = if relative { "0%" } else { "0" };
-    writeln!(
-        svg,
-        r#"<g text-anchor="middle" font-size="14">
-<text x="420" y="283" font-weight="700">{zero}</text>
-<text x="420" y="319">7-men</text></g>
+    svg.push_str(
+        r#"<text x="420" y="319" text-anchor="middle" font-size="14">7-men</text>
 </g>
-</svg>"#
-    )
-    .unwrap();
+</svg>
+"#,
+    );
     svg
 }
 
