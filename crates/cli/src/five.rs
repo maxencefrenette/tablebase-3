@@ -1,5 +1,6 @@
 //! Retrograde analysis for five men. A pawn arrangement is one independent
 //! reversible graph. Count exits once, then generate predecessors on demand.
+mod encode;
 use shakmaty::{
     Bitboard, CastlingMode, Chess,
     Color::{Black, White},
@@ -15,9 +16,7 @@ use std::{
 };
 use tablebase_probe::{
     Tablebase, Wdl,
-    five::{
-        FRAME, IDS, Layout, Material, PLANE, Plane, ROW, WDL_FRAME, address, offset, transform,
-    },
+    five::{IDS, Layout, Material, PLANE, Plane, address, offset, transform},
 };
 
 // 0 draw, 1 mate, 2*n win in n, 2*n+1 loss in n. Unreachable squares
@@ -105,6 +104,8 @@ fn weight(plane: Plane, kings: [Square; 2]) -> u8 {
 
 struct Graph<'a> {
     values: &'a mut [u8],
+    resets: &'a mut [u64],
+    pushes: bool,
     pending: Vec<u8>,
     current: Vec<u32>,
     next: Vec<u32>,
@@ -124,23 +125,48 @@ impl Graph<'_> {
         }
         let mut left = moves.len() as u8;
         let mut escape = false;
+        let mut win = false;
+        let mut by_reset = false;
         for mv in moves {
             if !mv.is_zeroing() {
+                continue;
+            }
+            let shortcut = mv.is_capture()
+                || (self.pushes
+                    && mv.role() == Pawn
+                    && mv.promotion().is_none()
+                    && mv
+                        .from()
+                        .is_some_and(|sq| sq.to_u32().abs_diff(mv.to().to_u32()) == 8));
+            if win && !shortcut {
                 continue;
             }
             let mut child = pos.clone();
             child.play_unchecked(mv);
             match exits.child(&child) {
                 Wdl::Loss => {
-                    self.values[i] = 2;
-                    self.next.push(i as u32);
-                    return;
+                    win = true;
+                    by_reset = shortcut;
+                    if by_reset {
+                        break;
+                    }
                 }
-                Wdl::Draw => escape = true,
+                Wdl::Draw if !win => {
+                    escape = true;
+                    by_reset |= mv.is_capture();
+                }
+                Wdl::Draw => (),
                 Wdl::Win => left -= 1,
             }
         }
-        if left == 0 {
+        // Only a reset achieving the final outcome can replace a value.
+        if by_reset {
+            self.resets[i / 64] |= 1 << (i % 64);
+        }
+        if win {
+            self.values[i] = 2;
+            self.next.push(i as u32);
+        } else if left == 0 {
             self.values[i] = 3;
             self.next.push(i as u32);
         } else {
@@ -164,6 +190,10 @@ impl Graph<'_> {
                 return;
             }
         } else {
+            // A quiet winning move beats a drawing capture.
+            if *left == DRAW_ESCAPE {
+                self.resets[i / 64] &= !(1 << (i % 64));
+            }
             *left = 0;
         }
         self.values[i] = if child & 1 == 1 { child + 1 } else { child + 3 };
@@ -247,10 +277,16 @@ fn positions(mat: Material, plane: Plane, mut f: impl FnMut(usize, [Square; 2], 
     }
 }
 
-fn solve(mat: Material, tb: &Tablebase, promotions: &[Vec<u8>]) -> Vec<u8> {
+fn solve(
+    mat: Material,
+    tb: &Tablebase,
+    promotions: &[Vec<u8>],
+    pushes: bool,
+) -> (Vec<u8>, Vec<u64>) {
     let layout = mat.layout();
     let np = mat.pawns();
     let mut data = vec![ILLEGAL; layout.len()];
+    let mut resets = vec![0; layout.len() / 64];
     let mut start = 0;
     for group in layout
         .planes
@@ -266,6 +302,8 @@ fn solve(mat: Material, tb: &Tablebase, promotions: &[Vec<u8>]) -> Vec<u8> {
         };
         let mut graph = Graph {
             values: &mut suffix[..len],
+            pushes,
+            resets: &mut resets[start / 64..(start + len) / 64],
             pending: vec![0; len],
             current: Vec::new(),
             next: Vec::new(),
@@ -282,7 +320,7 @@ fn solve(mat: Material, tb: &Tablebase, promotions: &[Vec<u8>]) -> Vec<u8> {
         graph.solve(mat, layout, start, group);
         start += len;
     }
-    data
+    (data, resets)
 }
 
 // Check forward moves independently of the predecessor enumeration, wave
@@ -357,117 +395,16 @@ fn fill(plane: &mut [u8]) {
     }
 }
 
-// Each set of four king rows gets a byte in the resident index. A
-// unanimous row is completely represented by its two-bit outcome. Store
-// only the mixed rows, in order, in the compressed random-access block.
-fn compact(rows: &mut Vec<u8>, source: &[u8], buffer: &mut [u8]) -> usize {
-    let mut used = 0;
-    let (groups, tail) = source.as_chunks::<{ 4 * ROW }>();
-    assert!(tail.is_empty());
-    for group in groups {
-        let mut codes = 0;
-        for (i, row) in group.as_chunks::<ROW>().0.iter().enumerate() {
-            let code = match row[0] {
-                b @ (0 | 0x55 | 0xaa) if row.iter().all(|&v| v == b) => b & 3,
-                _ => {
-                    buffer[used..used + ROW].copy_from_slice(row);
-                    used += ROW;
-                    3
-                }
-            };
-            codes |= code << (2 * i);
-        }
-        rows.push(codes);
-    }
-    used
-}
-
-// Pack the distances of losing slots in a WDL frame. Complete losing
-// rows go first, so a uniform loss needs no mixed WDL decompression.
-// The remaining distances follow the same order as the mixed WDL rows.
-fn compact_losses(source: &[u8], buffer: &mut [u8]) -> usize {
-    let mut used = 0;
-    for uniform in [true, false] {
-        for row in source.chunks(4 * ROW) {
-            if row.iter().all(|v| v & 1 != 0) == uniform {
-                for &v in row {
-                    if v & 1 != 0 {
-                        buffer[used] = v / 2;
-                        used += 1;
-                    }
-                }
-            }
-        }
-    }
-    used
-}
-
-// A section has a material ID, a format tag and a byte count, then
-// one offset per independent frame plus an end offset. WDL sections
-// finish with a single checksummed frame for the row index.
-fn encode(data: &[u8], mat: Material, dtz: bool, out: &mut Vec<u8>) -> io::Result<()> {
-    let mut encoder = zstd::bulk::Compressor::new(14)?;
-    encoder.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))?;
-    let mut buf = vec![0; zstd::zstd_safe::compress_bound(FRAME)];
-    let mut block = [0_u8; FRAME];
-    let mut rows = Vec::new();
-    let width = if dtz { FRAME } else { WDL_FRAME };
-    let blocks = data.len().div_ceil(width);
-    out.extend_from_slice(&(mat.id() as u32).to_le_bytes());
-    out.extend_from_slice(&(if dtz { 2u32 } else { 0 }).to_le_bytes());
-    let start = out.len() + 4;
-    out.resize(start + 4 * (blocks + 1), 0);
-    for (i, chunk) in data.chunks(width).enumerate() {
-        let off = (out.len() - start) as u32;
-        out[start + 4 * i..][..4].copy_from_slice(&off.to_le_bytes());
-        let used = if dtz {
-            compact_losses(chunk, &mut block)
-        } else {
-            compact(&mut rows, chunk, &mut block)
-        };
-        let len = encoder.compress_to_buffer(&block[..used], &mut buf[..])?;
-        out.extend_from_slice(&buf[..len]);
-    }
-    let end = (out.len() - start) as u32;
-    out[start + 4 * blocks..][..4].copy_from_slice(&end.to_le_bytes());
-    if !dtz {
-        out.extend_from_slice(&encoder.compress(&rows)?);
-    }
-    let len = (out.len() - start) as u32;
-    out[start - 4..start].copy_from_slice(&len.to_le_bytes());
-    Ok(())
-}
-
 // Reserve distances for all classes that reach the 100-ply horizon,
 // frequent endings and difficult conversions. All other classes retain WDL.
+// KQQvKQ needs a way out of repeated checks after both sides promote.
 const DTZ: &[&str] = &[
     "KBBvKB", "KBBvKN", "KBBvKP", "KBBvKQ", "KBBvKR", "KBNvKB", "KBNvKN", "KBNvKQ", "KBNvKR",
     "KBPvKB", "KBPvKN", "KBPvKP", "KBPvKR", "KNNvKB", "KNNvKN", "KNNvKP", "KNNvKQ", "KNNvKR",
     "KNPvKB", "KNPvKN", "KNPvKP", "KNPvKR", "KPPvKB", "KPPvKN", "KPPvKP", "KPPvKQ", "KPPvKR",
-    "KQBvKQ", "KQNvKQ", "KQPvKP", "KQPvKQ", "KQRvKQ", "KQRvKR", "KRBvKB", "KRBvKN", "KRBvKQ",
-    "KRBvKR", "KRNvKQ", "KRNvKR", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
+    "KQBvKQ", "KQNvKQ", "KQPvKP", "KQPvKQ", "KQQvKQ", "KQRvKQ", "KQRvKR", "KRBvKB", "KRBvKN",
+    "KRBvKQ", "KRBvKR", "KRNvKQ", "KRNvKR", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
 ];
-
-// The WDL stream is identical whether or not we include distances.
-// Use the same filled slots in both sections so a loss can be located
-// directly by its rank in the WDL stream, even across illegal squares.
-fn encode_class(
-    data: &mut [u8],
-    mat: Material,
-    dtz: bool,
-    out: &mut Vec<u8>,
-) -> io::Result<Vec<u8>> {
-    assert_eq!(data.len(), mat.layout().len());
-    fill(data);
-    let wdl = pack_wdl(data);
-    let promotions = zstd::bulk::compress(&wdl, 1)?;
-    encode(&wdl, mat, false, out)?;
-    drop(wdl);
-    if dtz {
-        encode(data, mat, true, out)?;
-    }
-    Ok(promotions)
-}
 
 struct Solved {
     section: Vec<u8>,
@@ -483,12 +420,20 @@ fn build(tb: &Tablebase, mat: Material, last: &[Vec<u8>]) -> io::Result<Solved> 
         assert_eq!(bytes.len(), n);
         promotions[m.id()] = bytes;
     }
-    let mut data = solve(mat, tb, &promotions);
+    let name = mat.name();
+    let dtz = DTZ.contains(&name.as_str());
+    let (mut data, resets) = solve(mat, tb, &promotions, encode::pawn_rule(mat, dtz));
     check(&data, mat, tb, &promotions);
     drop(promotions);
     let mut section = Vec::new();
-    let name = mat.name();
-    let promotions = encode_class(&mut data, mat, DTZ.contains(&name.as_str()), &mut section)?;
+    encode::wdl(&data, &resets, mat, dtz, &mut section)?;
+    drop(resets);
+    if dtz {
+        encode::distances(&data, mat, &mut section)?;
+    }
+    // Promotions in the next layer need a cheap, transient dense index.
+    fill(&mut data);
+    let promotions = zstd::bulk::compress(&pack_wdl(&data), 1)?;
     let len = section.len();
     eprintln!(
         "{name} {len} bytes in {:.1}s",
@@ -561,63 +506,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uniform_king_rows_are_answered_by_the_index() -> io::Result<()> {
-        let mat = Material::new([Rook.of(White), Pawn.of(White), Rook.of(Black)]);
-        let mut wdl = vec![0; WDL_FRAME + 4 * ROW];
-        let last = &mut wdl[WDL_FRAME..];
-        last[..ROW].fill(0x55);
-        last[ROW..2 * ROW].fill(0xaa);
-        last[2 * ROW] = 0x21;
-        let mut bytes = Vec::new();
-        encode(&wdl, mat, false, &mut bytes)?;
-        let body = &bytes[12..];
-        let offset = |i| u32::from_le_bytes(body[i..i + 4].try_into().unwrap()) as usize;
-        let (a, b, c) = (offset(0), offset(4), offset(8));
-        assert!(zstd::bulk::decompress(&body[a..b], WDL_FRAME)?.is_empty());
-        assert_eq!(
-            zstd::bulk::decompress(&body[b..c], WDL_FRAME)?,
-            wdl[WDL_FRAME + 2 * ROW..WDL_FRAME + 3 * ROW]
-        );
-        let rows = zstd::bulk::decompress(&body[c..], wdl.len() / (4 * ROW))?;
-        let (&last, first) = rows.split_last().unwrap();
-        assert!(first.iter().all(|&b| b == 0));
-        assert_eq!(last, 1 | (2 << 2) | (3 << 4));
-        Ok(())
-    }
-
-    #[test]
-    fn distances_follow_uniform_losses_then_mixed_losses() {
-        let mut data = [0; 4 * ROW * 4];
-        data[2] = 1; // mate
-        data[3] = 2; // win, ignored
-        data[4] = 201; // loss in 100
-        data[64..128].fill(11);
-        data[156] = 9;
-        data[192..].fill(31);
-        let mut packed = [0; 256];
-        let used = compact_losses(&data, &mut packed);
-        assert_eq!(used, 131);
-        assert_eq!(packed[..64], [5; 64]);
-        assert_eq!(packed[64..128], [15; 64]);
-        assert_eq!(packed[128..used], [0, 100, 4]);
-    }
-
-    #[test]
-    fn independently_checked_frames_with_a_partial_tail() -> io::Result<()> {
-        let mut bytes = Vec::new();
-        let mat = Material::new([Rook.of(White), Pawn.of(White), Rook.of(Black)]);
-        let data = vec![7; FRAME + 3];
-        encode(&data, mat, true, &mut bytes)?;
-        let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-        assert_eq!((word(0), word(4), word(8)), (mat.id(), 2, bytes.len() - 12));
-        let (a, b, end) = (12 + word(12), 12 + word(16), 12 + word(20));
-        assert_eq!((a, end), (24, bytes.len()));
-        assert_eq!(zstd::bulk::decompress(&bytes[a..b], FRAME)?, vec![3; FRAME]);
-        let tail = zstd::bulk::decompress(&bytes[b..end], FRAME)?;
-        assert_eq!(tail, [3; 3]);
-        bytes[b - 1] ^= 1;
-        assert!(zstd::bulk::decompress(&bytes[a..b], FRAME).is_err());
-        assert_eq!(zstd::bulk::decompress(&bytes[b..end], FRAME)?, tail);
-        Ok(())
+    fn a_quiet_win_cancels_a_drawing_capture_shortcut() {
+        let mut graph = Graph {
+            values: &mut [0],
+            resets: &mut [1],
+            pushes: false,
+            pending: vec![DRAW_ESCAPE],
+            current: vec![],
+            next: vec![],
+        };
+        graph.visit(0, 2, 1);
+        assert_eq!(graph.resets[0], 1);
+        graph.visit(0, 5, 1);
+        assert_eq!(graph.resets[0], 0);
+        assert_eq!(graph.values[0], 6);
     }
 }

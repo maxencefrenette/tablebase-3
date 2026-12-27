@@ -933,6 +933,23 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires mise run stockfish and data/5man.wdl"]
+    fn trace_repeats_dependencies_after_cached_answers() -> Result<()> {
+        let path = crate::workspace_root().join("data/5man.wdl");
+        let mut engine = Engine::start(&default_binary(), Some(&path), Mode::Trace)?;
+        engine.send("position fen 7k/8/r7/8/8/4K3/1P6/R7 w - - 0 1")?;
+        for _ in 0..2 {
+            for _ in 0..2 {
+                engine.send("d")?;
+                assert_eq!(engine.until("Tablebases DTZ:")?.trim(), "1 (1)");
+            }
+            // Rxa6 wins immediately and probes the four-piece child.
+            assert!(engine.coverage()?.iter().any(|k| k == "i:KRPvK"));
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires mise run benchmark-setup"]
     fn coverage_cannot_rank_a_forced_capture_above_the_table_limit() -> Result<()> {
         // Kxa2 is forced. Every child of this five-piece root is covered by

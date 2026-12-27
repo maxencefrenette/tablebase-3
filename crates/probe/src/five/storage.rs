@@ -1,11 +1,12 @@
 //! A four-man base plus individually selectable five-man sections.
-//! Two bits per king row answer uniform rows without taking a lock.
-//! Mixed rows and defender distances use independently compressed blocks.
+//! New sections group all king placements into packets. Legacy sections
+//! use two-bit row codes and independent zstd frames.
 //! Mapping the immutable file lets all match workers share its pages.
-use super::{FRAME, IDS, Material, ROW, WDL_FRAME, coordinates};
+use super::{FRAME, IDS, Material, ROW, WDL_FRAME, codec, coordinates};
 use crate::{Tablebase, Wdl, distance};
 use memmap2::Mmap;
-use shakmaty::{Board, Color};
+use shakmaty::{Board, Chess, Color, Position};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     fs::File,
     io::{self, Write},
@@ -21,8 +22,14 @@ struct Section {
     material: Material,
     wdl: Range<usize>,
     rows: Vec<u8>,
-    // Tag 1 stores a full byte plane. Tag 2 keeps only losing slots.
-    losses: Option<(Range<usize>, bool)>,
+    outcomes: Option<codec::Outcomes>,
+    losses: Option<(Range<usize>, LossKind)>,
+}
+
+enum LossKind {
+    Dense,
+    Packed,
+    Tiles(codec::dtz::Distances),
 }
 
 struct Blocks {
@@ -30,10 +37,42 @@ struct Blocks {
     slots: Vec<(usize, Vec<u8>)>,
 }
 
+// A slot keeps the complete canonical address and result in one word.
+// A collision can only cause a miss, even with concurrent readers.
+struct Memo(Vec<AtomicU64>);
+
+impl Memo {
+    fn new() -> Self {
+        Self((0..16384).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn lookup(
+        &self,
+        material: Material,
+        i: usize,
+        compute: impl FnOnce() -> Option<u8>,
+    ) -> Option<u8> {
+        let key = ((material.id() as u64) << 32) | i as u64;
+        let idx = key.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - self.0.len().ilog2());
+        let slot = &self.0[idx as usize];
+        let cached = slot.load(Ordering::Relaxed);
+        if cached != 0 && cached >> 8 == key {
+            return Some(cached as u8);
+        }
+        let value = compute()?;
+        slot.store((key << 8) | u64::from(value), Ordering::Relaxed);
+        Some(value)
+    }
+}
+
 pub(crate) struct Archive {
     file: Mmap,
     sections: Vec<Option<Section>>,
     blocks: Mutex<Blocks>,
+    cache: Mutex<codec::Cache>,
+    dtz: Mutex<codec::dtz::Cache>,
+    wins: Memo,
+    wdl: Memo,
 }
 
 fn invalid() -> io::Error {
@@ -62,7 +101,7 @@ pub(crate) fn load(file: &File) -> io::Result<Tablebase> {
         let Some(&material) = classes.iter().find(|m| m.id() == id) else {
             return Err(invalid());
         };
-        let Some(kind @ 0..=2) = word(&data, pos + 4) else {
+        let Some(kind @ 0..=4) = word(&data, pos + 4) else {
             return Err(invalid());
         };
         let len = word(&data, pos + 8).ok_or_else(invalid)?;
@@ -70,6 +109,35 @@ pub(crate) fn load(file: &File) -> io::Result<Tablebase> {
         let slots = material.layout().len();
         let blocks = slots.div_ceil(FRAME);
         let payload = data.get(pos..pos + len).ok_or_else(invalid)?;
+        if kind == 3 {
+            if sections[id].is_some() {
+                return Err(invalid());
+            }
+            sections[id] = Some(Section {
+                material,
+                wdl: pos..pos + len,
+                rows: Vec::new(),
+                outcomes: Some(codec::Outcomes::load(material, payload)?),
+                losses: None,
+            });
+            pos += len;
+            continue;
+        }
+        if kind == 4 {
+            let section = sections[id].as_mut().ok_or_else(invalid)?;
+            if section.losses.is_some()
+                || !section
+                    .outcomes
+                    .as_ref()
+                    .is_some_and(codec::Outcomes::has_losses)
+            {
+                return Err(invalid());
+            }
+            let dist = codec::dtz::Distances::load(payload, slots / codec::SIDE)?;
+            section.losses = Some((pos..pos + len, LossKind::Tiles(dist)));
+            pos += len;
+            continue;
+        }
         if word(payload, 0) != Some(4 * (blocks + 1)) {
             return Err(invalid());
         }
@@ -88,7 +156,19 @@ pub(crate) fn load(file: &File) -> io::Result<Tablebase> {
                 return Err(invalid());
             }
             let section = sections[id].as_mut().ok_or_else(invalid)?;
-            if section.losses.replace((range, kind == 2)).is_some() {
+            if section.outcomes.is_some()
+                || section
+                    .losses
+                    .replace((
+                        range,
+                        if kind == 2 {
+                            LossKind::Packed
+                        } else {
+                            LossKind::Dense
+                        },
+                    ))
+                    .is_some()
+            {
                 return Err(invalid());
             }
         } else if sections[id].is_some() {
@@ -101,6 +181,7 @@ pub(crate) fn load(file: &File) -> io::Result<Tablebase> {
             }
             sections[id] = Some(Section {
                 rows,
+                outcomes: None,
                 material,
                 wdl: range,
                 losses: None,
@@ -114,6 +195,10 @@ pub(crate) fn load(file: &File) -> io::Result<Tablebase> {
     base.archive = Some(Archive {
         file: data,
         sections,
+        cache: Mutex::new(codec::Cache::new()),
+        dtz: Mutex::default(),
+        wins: Memo::new(),
+        wdl: Memo::new(),
         blocks: Mutex::new(Blocks {
             decoder: zstd::bulk::Decompressor::new()?,
             slots: (0..CACHE).map(|_| (usize::MAX, Vec::new())).collect(),
@@ -179,6 +264,15 @@ fn loss_rank<'a>(rows: &[u8], i: usize, mixed: impl FnOnce() -> Option<&'a [u8]>
 }
 
 impl Archive {
+    // Cached answers may hide probes into other material classes. Reuse
+    // them within one trace, then rediscover dependencies in the next.
+    // Decoded masks and distances have no such side effects.
+    pub(crate) fn clear_memos(&self) {
+        for entry in self.wdl.0.iter().chain(&self.wins.0) {
+            entry.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
         let mut output = File::create_new(path)?;
         output.set_len(self.file.len() as u64)?;
@@ -194,7 +288,7 @@ impl Archive {
             visit(
                 &s.material.name(),
                 &self.file[s.wdl.clone()],
-                s.losses.clone().map(|(r, _)| &self.file[r]),
+                s.losses.as_ref().map(|(r, _)| &self.file[r.clone()]),
             );
         }
     }
@@ -205,8 +299,23 @@ impl Archive {
         Some((section, mat.layout().index(p, kings, side)))
     }
 
-    pub(crate) fn wdl(&self, board: &Board, turn: Color) -> Option<Wdl> {
+    pub(crate) fn wdl(&self, tb: &Tablebase, board: &Board, turn: Color) -> Option<Wdl> {
         let (s, i) = self.locate(board, turn)?;
+        if let Some(outcomes) = &s.outcomes {
+            let code = self.wdl.lookup(s.material, i, || {
+                self.lookup(tb, board, turn, s, i, outcomes)
+                    .map(|v| match v {
+                        Wdl::Draw => 0,
+                        Wdl::Win => 1,
+                        Wdl::Loss => 2,
+                    })
+            })?;
+            return Some(match code {
+                0 => Wdl::Draw,
+                1 => Wdl::Win,
+                _ => Wdl::Loss,
+            });
+        }
         let code = match row(&s.rows, i / 4) {
             Row::Uniform(value) => value,
             Row::Mixed(offset) => {
@@ -223,18 +332,76 @@ impl Archive {
         }
     }
 
-    pub(crate) fn has_dtz(&self, board: &Board, turn: Color) -> bool {
-        self.locate(board, turn)
-            .is_some_and(|(s, _)| s.losses.is_some())
+    fn lookup(
+        &self,
+        tb: &Tablebase,
+        board: &Board,
+        turn: Color,
+        s: &Section,
+        i: usize,
+        outcomes: &codec::Outcomes,
+    ) -> Option<Wdl> {
+        let data = &self.file[s.wdl.clone()];
+        if outcomes.bare() && board.by_color(turn).count() == 1 {
+            return codec::bare_king(tb, board, turn, outcomes.quiet_result(data, i), |child| {
+                let (_, index) = self.locate(child, !turn)?;
+                Some(outcomes.lookup(data, &self.cache, s.material, index)?.0)
+            });
+        }
+        let (mut value, flags) = outcomes.lookup(data, &self.cache, s.material, i)?;
+        if flags & codec::CAPTURES != 0 {
+            value = codec::captures(tb, board, turn, value)?;
+        }
+        if value != Wdl::Win
+            && flags & codec::PUSH != 0
+            && outcomes.pawn_win(data, &self.cache, board, turn)?
+        {
+            return Some(Wdl::Win);
+        }
+        Some(value)
+    }
+
+    // Reconstructing a win can require many losing child packets. Reuse
+    // the exact answer on repeated probes of the same canonical position.
+    pub(crate) fn winning(
+        &self,
+        pos: &Chess,
+        compute: impl FnOnce() -> Option<i32>,
+    ) -> Option<i32> {
+        let (section, i) = self.locate(pos.board(), pos.turn())?;
+        section.losses.as_ref()?;
+        if pos.legal_ep_square().is_some() {
+            return compute();
+        }
+        self.wins
+            .lookup(section.material, i, || u8::try_from(compute()?).ok())
+            .map(i32::from)
     }
 
     pub(crate) fn loss_plies(&self, board: &Board, turn: Color) -> Option<u8> {
         let (s, i) = self.locate(board, turn)?;
-        let (range, packed) = s.losses.as_ref()?;
+        let (range, kind) = s.losses.as_ref()?;
+        if let LossKind::Tiles(dist) = kind {
+            return self.dtz.lock().unwrap().lookup(
+                dist,
+                &self.file[range.clone()],
+                s.material,
+                i,
+                || {
+                    s.outcomes.as_ref()?.losses(
+                        &self.file[s.wdl.clone()],
+                        &self.cache,
+                        s.material,
+                        i / codec::SIDE,
+                    )
+                },
+            );
+        }
+        let packed = matches!(kind, LossKind::Packed);
         let block = i / FRAME;
         let mut cache = self.blocks.lock().unwrap();
         let mut offset = i % FRAME;
-        if *packed {
+        if packed {
             let size = WDL_FRAME / (4 * ROW);
             let start = block * size;
             let rows = &s.rows[start..(start + size).min(s.rows.len())];

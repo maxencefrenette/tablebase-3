@@ -165,7 +165,7 @@ impl Tablebase {
                 return self
                     .archive
                     .as_ref()
-                    .and_then(|a| a.wdl(board, turn))
+                    .and_then(|a| a.wdl(self, board, turn))
                     .ok_or("five-man class unavailable");
             }
             6.. => return Err("expected at most five pieces including kings"),

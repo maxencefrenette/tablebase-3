@@ -105,12 +105,7 @@ pub(super) fn promotions() {
     }
 }
 
-/// Print one `tb3coverage` line to stdout and clear the process-wide trace.
-/// Call after search workers stop. Space-separated material keys use `w:` for
-/// WDL, `d:` for DTZ and `i:` for internal WDL dependencies. Attempts include
-/// misses. An empty trace prints only the command name.
-#[unsafe(no_mangle)]
-pub extern "C" fn tb3_coverage() {
+pub(super) fn report() {
     let mut out = std::io::stdout().lock();
     let _ = write!(out, "tb3coverage");
     for (id, kind) in std::mem::take(&mut *SEEN.lock().unwrap()) {

@@ -207,6 +207,14 @@ fn verify_five() {
         // Cover both reconstruction of a win and a stored losing distance.
         ("8/8/5Bb1/2k5/8/6K1/8/1R6 w - - 0 78", 33),
         ("1r3b2/8/8/3K1k2/2N5/8/8/8 w - - 0 74", -24),
+        // White promoted to a second queen and then repeated under checks.
+        ("Q1Q5/1K2k1q1/8/8/8/8/8/8 b - - 0 129", -10),
+        ("Q7/4k3/1KQ5/8/8/8/1q6/8 w - - 35 147", 9),
+        // The same board wins a reset sooner with en passant. Neither
+        // probe may reuse the other distance from the win cache.
+        ("8/7P/4k3/2Pp4/2K5/8/8/8 w - - 0 1", 3),
+        ("8/7P/4k3/2Pp4/2K5/8/8/8 w - d6 0 1", 1),
+        ("8/7P/4k3/2Pp4/2K5/8/8/8 w - - 0 1", 3),
     ] {
         let pos = fen
             .parse::<shakmaty::fen::Fen>()

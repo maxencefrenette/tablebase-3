@@ -9,7 +9,6 @@
 //! which includes both colors. Bit 0 is a1 and bit 63 is h8. Pass 0 for White
 //! to move or 1 for Black, and the en passant target square or 64 for none.
 //! The caller handles repetition and the live halfmove clock.
-pub use crate::coverage::tb3_coverage;
 use crate::{Tablebase, Wdl, probe_kpk};
 use shakmaty::{
     Bitboard, Board, ByColor, ByRole, CastlingMode, Chess,
@@ -22,6 +21,20 @@ use std::{
 };
 
 static TABLE: RwLock<Option<Tablebase>> = RwLock::new(None);
+
+/// Print one `tb3coverage` line and clear the trace after search workers
+/// stop. Space-separated material keys use `w:` for WDL, `d:` for DTZ and
+/// `i:` for internal WDL dependencies. Attempts include misses. An empty
+/// trace prints only the command name.
+#[unsafe(no_mangle)]
+pub extern "C" fn tb3_coverage() {
+    if let Some(table) = TABLE.read().unwrap().as_ref()
+        && let Some(archive) = &table.archive
+    {
+        archive.clear_memos();
+    }
+    crate::coverage::report();
+}
 
 /// Replace the process-wide table between searches and clear recorded coverage.
 ///

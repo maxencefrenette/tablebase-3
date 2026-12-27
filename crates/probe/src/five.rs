@@ -1,5 +1,6 @@
 //! Index five-piece positions by the three non-kings, then turn and king pair.
 //! The side with two or three non-kings is always White after normalization.
+pub mod codec;
 pub(crate) mod storage;
 use shakmaty::{
     Board, Color,

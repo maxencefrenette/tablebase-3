@@ -1,0 +1,709 @@
+//! Train one entropy model per material and side to move. All predictions
+//! are lossless: a packet records the differences needed on legal squares.
+use std::io;
+use tablebase_probe::five::{Material, codec::*};
+
+#[derive(Clone, Copy)]
+struct Symbol {
+    model: u8,
+    value: u8,
+}
+
+struct Histogram(Vec<[u32; 256]>);
+
+impl Histogram {
+    fn new(models: usize) -> Self {
+        Self(vec![[0; 256]; models])
+    }
+
+    fn add(&mut self, symbols: &[Symbol]) {
+        for s in symbols {
+            self.0[s.model as usize][s.value as usize] += 1;
+        }
+    }
+
+    fn cost(&self) -> f64 {
+        let cost = |n: u32| f64::from(n) * f64::from(n.max(1)).log2();
+        self.0
+            .iter()
+            .map(|model| cost(model.iter().sum()) - model.iter().copied().map(cost).sum::<f64>())
+            .sum()
+    }
+
+    fn finish(&self, header: &mut Vec<u8>) -> Encoder {
+        let mut tables = Vec::new();
+        for model in &self.0 {
+            let sum = u64::from(model.iter().sum::<u32>()).max(1);
+            let mut frequencies = model.map(|n| {
+                ((u64::from(n) * TOTAL as u64 + sum / 2) / sum).max(u64::from(n != 0)) as u32
+            });
+            let mut used = frequencies.iter().sum::<u32>();
+            if used == 0 {
+                frequencies[0] = TOTAL as u32;
+                used = TOTAL as u32;
+            }
+            while used != TOTAL as u32 {
+                let add = used < TOTAL as u32;
+                let i = (0..256)
+                    .filter(|&i| add || frequencies[i] > 1)
+                    .max_by_key(|&i| {
+                        let delta = i64::from(model[i]) * TOTAL as i64
+                            - i64::from(frequencies[i]) * sum as i64;
+                        if add { delta } else { -delta }
+                    })
+                    .unwrap();
+                if add {
+                    frequencies[i] += 1;
+                    used += 1;
+                } else {
+                    frequencies[i] -= 1;
+                    used -= 1;
+                }
+            }
+            let mut start = 0;
+            tables.push(frequencies.map(|freq| {
+                header.extend_from_slice(&(freq as u16).to_le_bytes());
+                let prev = start;
+                start += freq;
+                (prev, freq)
+            }));
+        }
+        Encoder(tables)
+    }
+}
+
+struct Encoder(Vec<[(u32, u32); 256]>);
+
+impl Encoder {
+    // Invert Decoder::read in reverse symbol order. The known packet
+    // shape determines the end, so the terminal state is simply zero.
+    fn write(&self, symbols: &[Symbol], out: &mut Vec<u8>) {
+        if symbols.is_empty() {
+            return;
+        }
+        let mut state = 0u32;
+        for symbol in symbols.iter().rev() {
+            let (base, freq) = self.0[symbol.model as usize][symbol.value as usize];
+            if (state >> (32 - SCALE)) >= freq {
+                out.extend_from_slice(&(state as u16).to_le_bytes());
+                state >>= 16;
+            }
+            state = ((state / freq) << SCALE) + state % freq + base;
+        }
+        let len = 4 - state.leading_zeros().min(31) / 8;
+        out.extend_from_slice(&state.to_le_bytes()[..len as usize]);
+    }
+}
+
+#[derive(Default)]
+struct Packets {
+    header: Vec<u8>,
+    directory: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+impl Packets {
+    fn push(&mut self, tag: u8, encoder: &Encoder, symbols: &[Symbol]) -> io::Result<()> {
+        let before = self.bytes.len();
+        encoder.write(symbols, &mut self.bytes);
+        self.record(tag, before)
+    }
+
+    fn record(&mut self, tag: u8, before: usize) -> io::Result<()> {
+        let len = self.bytes.len() - before;
+        let code = u16::try_from((len << 4) | usize::from(tag))
+            .map_err(|_| io::Error::other("five-man packet exceeds 4095 bytes"))?;
+        self.directory.extend_from_slice(&code.to_le_bytes());
+        Ok(())
+    }
+
+    fn finish(mut self, mat: Material, kind: u32, out: &mut Vec<u8>) -> io::Result<()> {
+        self.header.extend_from_slice(&self.directory);
+        let header = zstd::bulk::compress(&self.header, 10)?;
+        let size = 4 + header.len() + self.bytes.len() + 32;
+        out.extend_from_slice(&(mat.id() as u32).to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+        let start = out.len();
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&self.bytes);
+        let digest = blake3::hash(&out[start..]);
+        out.extend_from_slice(digest.as_bytes());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Tokens(Vec<Symbol>);
+
+impl Tokens {
+    fn emit(&mut self, model: u8, value: u8) {
+        self.0.push(Symbol { model, value });
+    }
+}
+
+// Price candidate references in 1/32 bits using the sample for this side.
+// Until the histogram is available, favor nearby rows and small changes.
+struct Prices(Vec<[u16; 256]>);
+
+impl Prices {
+    fn learn(sample: Histogram) -> Self {
+        Self(
+            sample
+                .0
+                .into_iter()
+                .map(|row| {
+                    let sum = f64::from(row.iter().sum::<u32>());
+                    row.map(|n| {
+                        let bits = ((sum + 4.) / (f64::from(n) + 0.125)).log2();
+                        (32. * bits.min(SCALE as f64)).round() as u16
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn get(&self, model: u8, value: u8) -> u32 {
+        u32::from(self.0[model as usize][value as usize])
+    }
+}
+
+// One or two changed squares have short codes. For larger differences,
+// send the affected ranks, followed by their eight-bit file patterns.
+fn changes(mask: u64, reference: u8, square: u8, mut emit: impl FnMut(u8, u8)) {
+    let model = row::change(reference);
+    match mask.count_ones() {
+        1 => emit(model, mask.trailing_zeros() as u8 ^ square),
+        2 => {
+            let first = mask.trailing_zeros() as u8;
+            let gap = 63 - mask.leading_zeros() as u8 - first;
+            emit(model, 63 + gap);
+            emit(row::PAIR_START, first ^ square);
+        }
+        _ => {
+            emit(model, 127);
+            let mut ranks = 0u8;
+            for (i, byte) in mask.to_le_bytes().iter().enumerate() {
+                ranks |= u8::from(*byte != 0) << i;
+            }
+            emit(row::ranks(reference), ranks);
+            let mut prev = 0;
+            while ranks != 0 {
+                let byte = (mask >> (8 * ranks.trailing_zeros())) as u8;
+                emit(row::byte(prev, ranks), prev ^ byte);
+                prev = byte;
+                ranks &= ranks - 1;
+            }
+        }
+    }
+}
+
+impl Tokens {
+    // Merge consecutive rows while their required bits are compatible.
+    // Remaining holes inherit the chosen reference at no additional cost.
+    fn plane(&mut self, yes: &Plane, no: &Plane, prices: Option<&Prices>) -> u8 {
+        if yes.iter().all(|&x| x == 0) {
+            return 0;
+        }
+        if no.iter().all(|&x| x == 0) {
+            return FULL;
+        }
+        let mut rows = [0u64; 64];
+        let mut context = row::START;
+        let mut i = 0;
+        while i < 64 {
+            let (mut ones, mut zeros) = (yes[i], no[i]);
+            let mut end = i + 1;
+            while end < 64 && (ones & no[end]) | (zeros & yes[end]) == 0 {
+                ones |= yes[end];
+                zeros |= no[end];
+                end += 1;
+            }
+            let delta = |base: u64| (base ^ ones) & (ones | zeros);
+            let mut best = u32::MAX;
+            let mut op = 0;
+            let mut change = 0;
+            let mut value = 0;
+            let mut try_row = |base: u64, code: u8, penalty: u32| {
+                let diff = delta(base);
+                let instruction = code + row::XOR * u8::from(diff != 0);
+                let cost = if let Some(prices) = prices {
+                    let mut bits = prices.get(row::instruction(context, i), instruction);
+                    if bits >= best {
+                        return;
+                    }
+                    if diff != 0 {
+                        changes(diff, code, i as u8, |m, v| bits += prices.get(m, v));
+                    }
+                    bits
+                } else {
+                    penalty + change_cost(diff)
+                };
+                if cost < best {
+                    best = cost;
+                    op = instruction;
+                    change = diff;
+                    value = base ^ diff;
+                }
+            };
+            if i > 0 {
+                try_row(rows[i - 1], 2, 0);
+            }
+            if i >= 8 {
+                try_row(rows[i - 8], 9, 6);
+            }
+            try_row(0, 0, 7);
+            try_row(!0, 1, 7);
+            if ones != 0 && zeros != 0 && (i < 8 || delta(rows[i - 8]) != 0) {
+                for d in 2..=i {
+                    try_row(rows[i - d], d as u8 + 1, 11 + 2 * d.ilog2());
+                }
+            }
+            self.emit(row::instruction(context, i), op);
+            if change != 0 {
+                changes(change, op - row::XOR, i as u8, |m, v| self.emit(m, v));
+            }
+            rows[i..end].fill(value);
+            context = row::next(value, change != 0);
+            if end > i + 1 {
+                self.emit(
+                    row::instruction(context, i + 1),
+                    row::RUN + (end - i - 2) as u8,
+                );
+                context += row::AFTER_RUN;
+            }
+            i = end;
+        }
+        MIXED
+    }
+}
+
+fn change_cost(x: u64) -> u32 {
+    match x.count_ones() {
+        0 => 0,
+        1 => 15,
+        2 => 25,
+        n => {
+            fn ranks(mut x: u64) -> u64 {
+                x |= x >> 1;
+                x |= x >> 2;
+                x |= x >> 4;
+                x & 0x0101_0101_0101_0101
+            }
+            let used = ranks(x);
+            let edges = used & ranks(x ^ (x >> 8));
+            17 + 4 * used.count_ones() + 7 * edges.count_ones() + n.min(18)
+        }
+    }
+}
+
+// A legal loss with fewer than 100 plies left proves a win for
+// adjacent placements of the other king, if a quiet move can reach it.
+// Skip the whole packet at the horizon and on diagonal stabilizers.
+fn by_king(others: &[u8], side: usize) -> Plane {
+    let expand = |mask: u64| {
+        let left = (mask >> 1) & 0x7f7f7f7f7f7f7f7f;
+        let right = (mask << 1) & 0xfefefefefefefefe;
+        let wide = mask | left | right;
+        left | right | (wide << 8) | (wide >> 8)
+    };
+    let mut rows = [0u64; 64];
+    for (i, &v) in others.iter().enumerate() {
+        if v == 201 {
+            return [0; 64];
+        }
+        if v & 1 != 0 && v != super::ILLEGAL {
+            if side == 1 {
+                rows[i / 64] |= 1u64 << (i % 64);
+            } else {
+                rows[i % 64] |= 1u64 << (i / 64);
+            }
+        }
+    }
+    rows.map(expand)
+}
+
+fn packet(
+    data: &[u8],
+    resets: &[u64],
+    mat: Material,
+    number: usize,
+    flags: u8,
+    tokens: &mut Tokens,
+    prices: Option<&Prices>,
+) -> u8 {
+    let values = &data[number * SIDE..][..SIDE];
+    let resets = &resets[number * 64..];
+    let side = number % 2;
+    let king = if flags & KING != 0 && mat.layout().planes[number / 2].mirror == 0 {
+        by_king(&data[(number ^ 1) * SIDE..][..SIDE], side)
+    } else {
+        [0; 64]
+    };
+    let mut used = false;
+    let mut win = [0; 64];
+    let mut loss = [0; 64];
+    let mut draw = [0; 64];
+    let mut free = [0; 64];
+    for (i, &v) in values.iter().enumerate() {
+        if v == super::ILLEGAL {
+            continue;
+        }
+        let a = i / 64;
+        let b = i % 64;
+        let (j, k) = if flags & TRANSPOSE == 0 {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let bit = 1u64 << k;
+        if flags & CAPTURES != 0 && (resets[a] >> b) & 1 != 0 {
+            free[j] |= bit;
+        }
+        if v == 0 {
+            draw[j] |= bit;
+        } else if v & 1 != 0 {
+            loss[j] |= bit;
+        } else {
+            win[j] |= bit;
+            let (x, y) = if side == 0 { (b, a) } else { (a, b) };
+            if king[x] >> y & 1 != 0 && free[j] & bit == 0 {
+                free[j] |= bit;
+                used = true;
+            }
+        }
+    }
+    let wins = std::array::from_fn(|i| win[i] & !free[i]);
+    let mut plane = |a: &Plane, b: &Plane| tokens.plane(a, b, prices);
+    let (first, second) = if flags & LOSS_FIRST != 0 {
+        // A DTZ packet needs all real losses, even before checking resets.
+        (
+            plane(&loss, &std::array::from_fn(|i| win[i] | draw[i])),
+            plane(&wins, &draw),
+        )
+    } else {
+        (
+            plane(&wins, &std::array::from_fn(|i| loss[i] | draw[i])),
+            plane(&loss, &std::array::from_fn(|i| draw[i] & !free[i])),
+        )
+    };
+    let tag = first | second << 2;
+    if used && second != FULL {
+        tag ^ 15
+    } else {
+        tag
+    }
+}
+
+fn choose(data: &[u8], resets: &[u64], mat: Material, side: usize, dtz: bool) -> (u8, Prices) {
+    let mut best = f64::INFINITY;
+    let mut winner = (0, Histogram::new(0));
+    let mut tokens = Tokens::default();
+    let count = data.len() / super::PLANE;
+    for flags in [
+        0,
+        TRANSPOSE,
+        CAPTURES,
+        CAPTURES | TRANSPOSE,
+        KING,
+        KING | TRANSPOSE,
+        KING | CAPTURES,
+        KING | CAPTURES | TRANSPOSE,
+    ] {
+        // Both rooks generate many queries. Keep the result in one
+        // packet even when a second lookup could save a few bytes.
+        let rooks = mat
+            .0
+            .iter()
+            .filter(|p| p.role == shakmaty::Role::Rook)
+            .count();
+        if (!dtz || rooks >= 2) && flags & KING != 0 {
+            continue;
+        }
+        let flags = flags | if dtz { LOSS_FIRST } else { 0 };
+        let mut freq = Histogram::new(WDL_MODELS);
+        let mut cost = 0.;
+        for i in (0..count).step_by(count.div_ceil(512)) {
+            tokens.0.clear();
+            packet(data, resets, mat, 2 * i + side, flags, &mut tokens, None);
+            if !tokens.0.is_empty() {
+                cost += 24.;
+            }
+            freq.add(&tokens.0);
+        }
+        cost += freq.cost();
+        if flags & CAPTURES != 0 {
+            cost *= 1.04;
+        }
+        if flags & KING != 0 {
+            cost *= 1.12;
+        }
+        if cost < best {
+            winner = (flags, freq);
+            best = cost;
+        }
+    }
+    (winner.0, Prices::learn(winner.1))
+}
+
+// In minor-piece and pawn endings, omitting wins by a single pawn
+// advance pays for the extra loss-mask lookup. A major piece shifts the
+// tradeoff toward direct answers.
+pub(super) fn pawn_rule(mat: Material, dtz: bool) -> bool {
+    use shakmaty::Role::{Queen, Rook};
+    dtz && mat.pawns() != 0 && !mat.0.iter().any(|p| matches!(p.role, Rook | Queen))
+}
+
+pub(super) fn wdl(
+    data: &[u8],
+    resets: &[u64],
+    mat: Material,
+    dtz: bool,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut packs = Packets::default();
+    let bare = mat.0.iter().all(|p| p.color == shakmaty::Color::White);
+    for side in 0..2 {
+        if side == 1 && bare && !dtz {
+            break;
+        }
+        let (flags, prices) = choose(data, resets, mat, side, dtz);
+        let pushes = pawn_rule(mat, dtz) && flags & CAPTURES != 0;
+        packs.header.push(flags | if pushes { PUSH } else { 0 });
+        let mut freq = Histogram::new(WDL_MODELS);
+        let mut tokens = Tokens::default();
+        let mut packets = Vec::new();
+        for i in (side..data.len() / SIDE).step_by(2) {
+            let before = tokens.0.len();
+            let tag = packet(data, resets, mat, i, flags, &mut tokens, Some(&prices));
+            freq.add(&tokens.0[before..]);
+            packets.push((tag, before..tokens.0.len()));
+        }
+        let encoder = freq.finish(&mut packs.header);
+        for (tag, range) in packets {
+            packs.push(tag, &encoder, &tokens.0[range])?;
+        }
+    }
+    packs.finish(mat, 3, out)
+}
+
+use dtz::{KEYS, PACKED, SPLIT, SYMBOLS, tiles, walk};
+
+type Counts = [u32; SYMBOLS];
+
+// Cluster neighbor patterns by the cost of encoding their residuals.
+// Start with the most frequent patterns, then alternate estimating
+// frequencies and assigning patterns to the cheapest distribution.
+fn group(counts: &[Counts]) -> (Vec<u8>, Histogram) {
+    let mut active = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(key, row)| {
+            let n = row.iter().sum::<u32>();
+            (n != 0).then_some((key, n))
+        })
+        .collect::<Vec<_>>();
+    active.sort_unstable_by_key(|&(key, n)| (std::cmp::Reverse(n), key));
+    let k = active.len().clamp(1, 192);
+    let mut groups = Histogram::new(k);
+    let mut keys = vec![0; KEYS];
+    for (row, &(key, _)) in groups.0.iter_mut().zip(&active) {
+        row[..SYMBOLS].copy_from_slice(&counts[key]);
+    }
+    for _ in 0..4 {
+        let prices = Prices::learn(groups);
+        groups = Histogram::new(k);
+        for &(key, _) in &active {
+            let row = &counts[key];
+            let mut costs = [0u64; 256];
+            for (i, &n) in row.iter().enumerate() {
+                if n != 0 {
+                    for (total, p) in costs.iter_mut().zip(&prices.0) {
+                        *total += u64::from(n) * u64::from(p[i]);
+                    }
+                }
+            }
+            let best = (0..k).min_by_key(|&i| costs[i]).unwrap();
+            keys[key] = best as u8;
+            for (bin, n) in groups.0[best].iter_mut().zip(row) {
+                *bin += n;
+            }
+        }
+    }
+    (keys, groups)
+}
+
+// The costly case is a long sequence of non-zeroing replies on
+// both sides, especially with major pieces. In pawn endings a reset
+// often resolves the probe before any child distances are needed.
+fn tile_budget(mat: Material) -> u32 {
+    use shakmaty::{Color::*, Role::*};
+    let major = |color| {
+        mat.0
+            .iter()
+            .any(|p| p.color == color && matches!(p.role, Rook | Queen))
+    };
+    if mat.0.contains(&Pawn.of(Black)) {
+        1536
+    } else if major(White) && major(Black) {
+        224
+    } else if mat.0.contains(&Rook.of(White)) {
+        384
+    } else {
+        1024
+    }
+}
+
+fn loss_packet(data: &[u8], threshold: u32) -> (u8, Plane) {
+    let mut rows = [0u64; 64];
+    let mut tag = 0;
+    for (i, &v) in data.iter().enumerate() {
+        if v & 1 != 0 && v != super::ILLEGAL {
+            rows[i / 64] |= 1 << (i % 64);
+            let d = v / 2 + 1;
+            if tag == 0 {
+                tag = d.min(PACKED);
+            } else if tag != d {
+                tag = PACKED;
+            }
+        }
+    }
+    if tag >= SPLIT {
+        let losses = rows.iter().map(|row| row.count_ones()).sum::<u32>();
+        let split = losses
+            .div_ceil(threshold)
+            .next_power_of_two()
+            .ilog2()
+            .min(4);
+        tag = PACKED - split as u8;
+    }
+    (tag, rows)
+}
+
+fn visit_tile(
+    part: &[u8],
+    rows: &Plane,
+    count: usize,
+    tile: usize,
+    mut emit: impl FnMut(usize, u8),
+) {
+    walk(rows, count, tile, |i, n| {
+        let value = part[i] / 2 + 1;
+        emit(n.key(), n.symbol(value));
+        Some(value)
+    })
+    .unwrap();
+}
+
+pub(super) fn distances(data: &[u8], mat: Material, out: &mut Vec<u8>) -> io::Result<()> {
+    // Count once, then encode one tile at a time. Keeping every intermediate
+    // symbol and context would cost up to 800 MB per generation worker.
+    let budget = tile_budget(mat);
+    let mut counts = vec![[0; SYMBOLS]; KEYS];
+    for part in data.as_chunks::<SIDE>().0 {
+        let (tag, rows) = loss_packet(part, budget);
+        let count = tiles(tag);
+        for tile in 0..count {
+            visit_tile(part, &rows, count, tile, |key, value| {
+                counts[key][value as usize] += 1;
+            });
+        }
+    }
+    let (header, freq) = group(&counts);
+    drop(counts);
+    let mut packs = Packets {
+        header,
+        ..Packets::default()
+    };
+    let encoder = freq.finish(&mut packs.header);
+    let mut tokens = Tokens::default();
+    let mut bytes = Vec::new();
+    for part in data.as_chunks::<SIDE>().0 {
+        let (tag, rows) = loss_packet(part, budget);
+        let count = tiles(tag);
+        let start = packs.bytes.len();
+        for tile in 0..count {
+            tokens.0.clear();
+            visit_tile(part, &rows, count, tile, |key, value| {
+                tokens.emit(packs.header[key], value);
+            });
+            bytes.clear();
+            encoder.write(&tokens.0, &mut bytes);
+            if tile + 1 < count {
+                packs
+                    .bytes
+                    .extend(std::iter::repeat_n(255, bytes.len() / 255));
+                packs.bytes.push((bytes.len() % 255) as u8);
+            }
+            packs.bytes.extend_from_slice(&bytes);
+        }
+        packs.record(tag, start)?;
+    }
+    packs.finish(mat, 4, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_states_and_renormalization_match_the_decoder_format() {
+        let mut header = Vec::new();
+        let encoder = Histogram(vec![[1; 256]]).finish(&mut header);
+        assert_eq!(header, 8u16.to_le_bytes().repeat(256));
+        for (i, expected) in [
+            &[8][..],
+            &[8, 16],
+            &[8, 16, 24],
+            &[8, 16, 24, 32],
+            &[16, 24, 8, 32, 40],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let symbols = (1..=i + 1)
+                .map(|v| Symbol {
+                    model: 0,
+                    value: v as u8,
+                })
+                .collect::<Vec<_>>();
+            let mut bytes = Vec::new();
+            encoder.write(&symbols, &mut bytes);
+            assert_eq!(bytes, expected);
+        }
+    }
+
+    #[test]
+    fn king_wins_do_not_wrap_or_cross_the_halfmove_limit() {
+        use shakmaty::{Square, attacks};
+        let mut values = [super::super::ILLEGAL; SIDE];
+        let (a, b) = (Square::H1, Square::A8);
+        let i = 64 * a.to_usize() + b.to_usize();
+        values[i] = 199; // The defender loses in 99 plies.
+        assert_eq!(
+            by_king(&values, 0)[b.to_usize()],
+            attacks::king_attacks(a).0
+        );
+        assert_eq!(
+            by_king(&values, 1)[a.to_usize()],
+            attacks::king_attacks(b).0
+        );
+        values[i] = 201;
+        assert_eq!(by_king(&values, 0), [0; 64]);
+        assert_eq!(by_king(&values, 1), [0; 64]);
+    }
+
+    #[test]
+    fn uniform_losses_need_no_distance_stream() {
+        let mut data = [super::super::ILLEGAL; SIDE];
+        assert_eq!(loss_packet(&data, 128).0, 0);
+        data[..512].fill(1);
+        data[512..1024].fill(0);
+        assert_eq!(loss_packet(&data, 128).0, 1);
+        data[0] = 3;
+        assert_eq!(tiles(loss_packet(&data, 128).0), 4);
+        data.fill(201);
+        assert_eq!(tiles(loss_packet(&data, 128).0), 16);
+    }
+}

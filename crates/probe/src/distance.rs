@@ -61,7 +61,7 @@ impl Distances {
     pub(super) fn save(&self, tb: &Tablebase, path: &Path) -> io::Result<()> {
         let mut file = File::create(path)?;
         file.write_all(MAGIC)?;
-        let mut out = zstd::stream::write::Encoder::new(file, 9)?;
+        let mut out = zstd::stream::write::Encoder::new(file, 19)?;
         out.include_checksum(true)?;
         out.write_all(&tb.bits)?;
         out.write_all(&self.sliders)?;
@@ -172,24 +172,49 @@ impl Tablebase {
         if wdl == Wdl::Loss {
             return Some(-i32::from(self.loss_plies(data, board, turn)?.max(1)));
         }
-        if board.occupied().count() == 5 && !self.archive.as_ref()?.has_dtz(board, turn) {
-            return None;
-        }
         winning()
     }
 
     pub(super) fn winning_dtz(&self, pos: &Chess) -> Option<i32> {
+        if pos.board().occupied().count() == 5 {
+            return self
+                .archive
+                .as_ref()?
+                .winning(pos, || self.best_distance(pos));
+        }
+        self.best_distance(pos)
+    }
+
+    fn best_distance(&self, pos: &Chess) -> Option<i32> {
         let data = self.distances.as_ref()?;
         let mut best = i32::MAX;
-        for m in pos.legal_moves() {
+        // An immediate reset wins in one ply. Check those first so that
+        // we need no distance packets for any preceding quiet moves.
+        let mut moves = pos.legal_moves();
+        moves.sort_unstable_by_key(|m| !m.is_zeroing());
+        for m in moves {
             let mut child = pos.clone();
             child.play_unchecked(m);
+            // All remaining candidates are quiet. A two-ply win can
+            // only be improved by mating. To improve on three plies the
+            // defender must have no quiet reply.
+            if best <= 3 {
+                if child.is_checkmate() {
+                    return Some(1);
+                }
+                if best == 2 || child.legal_moves().iter().any(|m| !m.is_zeroing()) {
+                    continue;
+                }
+            }
             crate::coverage::dependency(child.board());
             if self.probe_wdl(&child).ok()? == Wdl::Loss {
                 if m.is_zeroing() {
                     return Some(1);
                 }
                 best = best.min(1 + i32::from(self.loss_plies(data, child.board(), child.turn())?));
+                if best == 1 {
+                    return Some(best);
+                }
             }
         }
         (best != i32::MAX).then_some(best)
