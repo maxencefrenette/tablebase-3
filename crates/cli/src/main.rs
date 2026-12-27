@@ -1,4 +1,5 @@
 mod benchmark;
+mod charts;
 mod inspect;
 mod positions;
 mod speed;
@@ -198,6 +199,7 @@ fn main() -> Result<()> {
   generate           Generate native tables in data/tablebase/ (see --five and --six)
   verify             Verify a stored class (--table NAME)
   probe              Look up WDL or DTZ for a FEN
+  coverage-charts    Regenerate the README WDL coverage charts
   inspect            Report per-class storage and compare archives
   analyze-benchmark  Diagnose conversions and time losses in saved games
   benchmark          Measure Elo in paired Stockfish games
@@ -214,6 +216,7 @@ Run tablebase-3 benchmark --help for match options.";
         }
         [cmd, rest @ ..] if cmd == "generate" => generate(rest, &dir),
         [cmd, rest @ ..] if cmd == "probe" => probe(rest, &file),
+        [cmd, rest @ ..] if cmd == "coverage-charts" => charts::run(rest, &file),
         [cmd, rest @ ..] if cmd == "inspect" => inspect::run(rest, &file),
         [cmd, rest @ ..] if cmd == "analyze-benchmark" => benchmark::analysis::run(rest, &file),
         [cmd, rest @ ..] if cmd == "benchmark" => benchmark::run(rest, &file),

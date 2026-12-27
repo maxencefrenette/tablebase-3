@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 340" width="480" height="340" role="img">
+<title>Share of positions by piece count · Percent covered</title>
+<rect width="480" height="340" rx="14" fill="#f7f9fc"/>
+<g font-family="system-ui, sans-serif" fill="#172d43">
+<text x="22" y="33" font-size="20" font-weight="700">Share of positions</text>
+<text x="458" y="32" font-size="13" text-anchor="end" fill="#486077">Percent covered</text>
+<path d="M60 292H458" stroke="#d4dfea"/><text x="51" y="296" text-anchor="end" font-size="13" fill="#486077">0%</text>
+<path d="M60 250H458" stroke="#d4dfea"/><text x="51" y="254" text-anchor="end" font-size="13" fill="#486077">20%</text>
+<path d="M60 208H458" stroke="#d4dfea"/><text x="51" y="212" text-anchor="end" font-size="13" fill="#486077">40%</text>
+<path d="M60 166H458" stroke="#d4dfea"/><text x="51" y="170" text-anchor="end" font-size="13" fill="#486077">60%</text>
+<path d="M60 124H458" stroke="#d4dfea"/><text x="51" y="128" text-anchor="end" font-size="13" fill="#486077">80%</text>
+<path d="M60 82H458" stroke="#d4dfea"/><text x="51" y="86" text-anchor="end" font-size="13" fill="#486077">100%</text>
+<g text-anchor="middle" font-size="14">
+<rect x="76" y="82.00" width="48" height="210.00" rx="3" fill="#087c75"/>
+<text x="100" y="73.00" font-weight="700">100%</text>
+<text x="100" y="319">3-man</text></g>
+<g text-anchor="middle" font-size="14">
+<rect x="156" y="82.00" width="48" height="210.00" rx="3" fill="#087c75"/>
+<text x="180" y="73.00" font-weight="700">100%</text>
+<text x="180" y="319">4-man</text></g>
+<g text-anchor="middle" font-size="14">
+<rect x="236" y="82.00" width="48" height="210.00" rx="3" fill="#087c75"/>
+<text x="260" y="73.00" font-weight="700">100%</text>
+<text x="260" y="319">5-man</text></g>
+<g text-anchor="middle" font-size="14">
+<rect x="316" y="291.43" width="48" height="0.57" rx="3" fill="#cd6018"/>
+<text x="340" y="282.43" font-weight="700">0.27%</text>
+<text x="340" y="319">6-man</text></g>
+<g text-anchor="middle" font-size="14">
+<text x="420" y="283" font-weight="700">0%</text>
+<text x="420" y="319">7+ men</text></g>
+</g>
+</svg>
