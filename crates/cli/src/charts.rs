@@ -165,7 +165,7 @@ fn chart(data: &[Coverage], relative: bool) -> String {
         svg,
         r#"<g text-anchor="middle" font-size="14">
 <text x="420" y="283" font-weight="700">{zero}</text>
-<text x="420" y="319">7+ men</text></g>
+<text x="420" y="319">7-men</text></g>
 </g>
 </svg>"#
     )
