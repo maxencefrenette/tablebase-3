@@ -21,6 +21,7 @@ use std::{io, sync::Mutex};
 pub mod dtz;
 #[cfg(feature = "encode")]
 pub(super) mod encode;
+pub mod slices;
 
 use crate::format::packet::*;
 // Range asymmetric numeral systems (rANS) with a 16-bit radix. Only

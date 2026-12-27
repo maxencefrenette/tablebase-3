@@ -41,19 +41,21 @@ impl Target {
             }
             Self::Pair(m) => positions(m, &mut visit),
             Self::Triple(m) => positions(m, &mut visit),
+            Target::Quad(_) => unreachable!("partial tables use packet verification"),
         }
     }
 }
 
 pub(super) fn regenerate(target: Target, tb: &Tablebase) -> io::Result<usize> {
     enum Reference {
-        Sliders(Tablebase),
+        Sliders(Box<Tablebase>),
         Codes(Vec<u8>),
     }
     let reference = match target {
-        Target::Slider(_) => Reference::Sliders(sliders::generate()),
+        Target::Slider(_) => Reference::Sliders(Box::new(sliders::generate())),
         Target::Pair(m) => Reference::Codes(solve(m, tb, &[], false).0),
         Target::Triple(m) => Reference::Codes(solve(m, tb, &[], false).0),
+        Target::Quad(_) => unreachable!("partial tables use packet verification"),
     };
     let mut count = 0;
     target.visit(|i, pos| {
@@ -108,6 +110,7 @@ pub(super) fn bellman(target: Target, tb: &Tablebase) -> io::Result<usize> {
         Target::Slider(_) => BYTES * 8,
         Target::Pair(m) => m.layout().len(),
         Target::Triple(m) => m.layout().len(),
+        Target::Quad(_) => unreachable!("partial tables use packet verification"),
     };
     let mut distances = vec![ABSENT; slots];
     target.visit(|i, pos| {
@@ -137,6 +140,7 @@ pub(super) fn bellman(target: Target, tb: &Tablebase) -> io::Result<usize> {
                     Target::Slider(_) => index(b, turn).unwrap(),
                     Target::Pair(_) => index::address::<2>(b, turn).1,
                     Target::Triple(_) => index::address::<3>(b, turn).1,
+                    Target::Quad(_) => unreachable!("partial tables use packet verification"),
                 };
                 if distances[j] == ABSENT {
                     return Err(io::Error::other(format!(

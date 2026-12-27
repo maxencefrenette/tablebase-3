@@ -66,8 +66,8 @@ pub unsafe extern "C" fn tb3_load(path: *const c_char, limit: &mut i32) -> i32 {
 /// `root_pieces` counts both kings and all other pieces on the actual board.
 /// `limit` is the engine's remaining ceiling after applying its settings,
 /// the limit from [`tb3_load`] and root move ranking. Zero disables probing.
-/// Keep cheap tables active throughout, but only decompress five-piece
-/// positions within two captures of the root.
+/// Keep the small tables active throughout search. Consult the larger
+/// compressed classes when at most seven pieces remain at the root.
 #[unsafe(no_mangle)]
 pub extern "C" fn tb3_probe_limit(root_pieces: i32, limit: i32) -> i32 {
     if root_pieces > 7 { limit.min(4) } else { limit }
@@ -202,8 +202,21 @@ pub extern "C" fn tb3_probe_wdl(
     let Some(tb) = table.as_ref() else {
         return i32::MAX;
     };
-    if (white | black).count_ones() as usize > tb.max_pieces() {
+    let count = (white | black).count_ones() as usize;
+    if count > tb.max_pieces() {
         return i32::MAX;
+    }
+    // All six-piece records have two pawns and one mobile piece
+    // (apart from the king) on each side. Reject other captures before
+    // constructing a board or sorting pieces.
+    if count == 6 {
+        let mobile = !(pawn | king);
+        if pawn.count_ones() != 2
+            || !(white & mobile).is_power_of_two()
+            || !(black & mobile).is_power_of_two()
+        {
+            return i32::MAX;
+        }
     }
     match tb.probe_wdl_stockfish(
         white, black, pawn, knight, bishop, rook, queen, king, turn, ep,

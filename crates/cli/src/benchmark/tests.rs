@@ -1,7 +1,7 @@
 use super::*;
 use crate::positions::sample;
 use fastrand::Rng;
-use shakmaty::{CastlingMode, EnPassantMode, fen::Fen};
+use shakmaty::{CastlingMode, EnPassantMode, Position, fen::Fen};
 #[test]
 #[ignore = "requires mise run benchmark-setup"]
 fn trace_includes_misses_and_resets_between_games() -> Result<()> {
@@ -107,12 +107,14 @@ fn probes_agree_with_rust() -> Result<()> {
         engine.send(&format!("position fen {fen}"))?;
         engine.send("d")?;
         let reply = engine.until("Tablebases WDL:")?;
-        let expected = match tb.probe_wdl(&pos)? {
-            Wdl::Loss => -2,
-            Wdl::Draw => 0,
-            Wdl::Win => 2,
+        let expected = match tb.probe_wdl(&pos) {
+            Ok(Wdl::Loss) => "-2 (1)",
+            Ok(Wdl::Draw) => "0 (1)",
+            Ok(Wdl::Win) => "2 (1)",
+            Err(_) if pos.board().occupied().count() == 6 => "0 (0)",
+            Err(err) => return Err(err.into()),
         };
-        assert_eq!(reply.trim(), format!("{expected} (1)"), "{fen}");
+        assert_eq!(reply.trim(), expected, "{fen}");
         assert_eq!(
             engine.until("Tablebases DTZ:")?.trim(),
             tb.probe_dtz(&pos)
@@ -133,6 +135,21 @@ fn probes_agree_with_rust() -> Result<()> {
     for ep in ["d3", "-"] {
         let fen = format!("8/8/8/8/2pP4/8/8/K5k1 b - {ep} 0 1");
         check(fen.parse::<Fen>()?.into_position(CastlingMode::Standard)?)?;
+    }
+    // In this six-piece ending both rook moves preserve WDL at a reset
+    // clock. Only Rh8 keeps the next reset within the 85 remaining plies.
+    let mut partial_dtz = false;
+    tb.visit_payloads(|name, _, dtz| partial_dtz |= name == "KRPvKBP" && dtz.is_some());
+    if partial_dtz {
+        for (fen, distance) in [
+            ("1B5r/6p1/6k1/8/8/7P/6K1/8 w - - 15 53", -84),
+            ("1B6/6p1/6k1/6r1/8/7P/6K1/8 w - - 15 53", -86),
+        ] {
+            let pos = fen.parse::<Fen>()?.into_position(CastlingMode::Standard)?;
+            assert_eq!(tb.probe_wdl(&pos), Ok(Wdl::Loss));
+            assert_eq!(tb.probe_dtz(&pos), Some(distance));
+            check(pos)?;
+        }
     }
     Ok(())
 }

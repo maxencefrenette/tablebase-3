@@ -1,6 +1,8 @@
 //! Generate classes in promotion dependency order, then encode each for its file.
 
 mod retrograde;
+mod slices;
+pub use slices::generate_six;
 mod sliders;
 mod target;
 pub use target::{Codec, Target};

@@ -10,6 +10,7 @@ pub enum Target {
     Slider(Material<1>),
     Pair(Material<2>),
     Triple(Material<3>),
+    Quad(Material<4>),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -28,7 +29,15 @@ impl Target {
             [] | [_] => Err("this class is solved by rules and has no stored record"),
             [a, b] => Ok(Self::Pair(Material::new([*a, *b]))),
             [a, b, c] => Ok(Self::Triple(Material::new([*a, *b, *c]))),
-            _ => Err("only tables through five pieces are supported"),
+            [a, b, c, d] => {
+                let m = Material::new([*a, *b, *c, *d]);
+                if slices::selected(m) {
+                    Ok(Self::Quad(m))
+                } else {
+                    Err("this six-piece class has no generation policy")
+                }
+            }
+            _ => Err("only tables through six pieces are supported"),
         }
     }
 
@@ -37,6 +46,7 @@ impl Target {
             Self::Slider(m) => m.key(),
             Self::Pair(m) => m.key(),
             Self::Triple(m) => m.key(),
+            Self::Quad(m) => m.key(),
         }
     }
 
@@ -45,6 +55,7 @@ impl Target {
             Self::Slider(m) => m.name(),
             Self::Pair(m) => m.name(),
             Self::Triple(m) => m.name(),
+            Self::Quad(m) => m.name(),
         }
     }
 
@@ -54,6 +65,14 @@ impl Target {
         }
         match self {
             Self::Slider(_) => (),
+            Self::Quad(m) => {
+                let [a, b, c, d] = m.pieces();
+                // A capture removes one piece. The triple's own plan also
+                // accounts for every promotion before or during that capture.
+                for triple in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
+                    Self::Triple(Material::new(triple)).plan(order);
+                }
+            }
             Self::Pair(m) => {
                 for p in dependencies(m) {
                     Self::Pair(p).plan(order)
@@ -90,6 +109,12 @@ impl Target {
             }
             Self::Pair(m) => encode(m, tb, codec),
             Self::Triple(m) => encode(m, tb, codec),
+            Self::Quad(m) => {
+                if codec != Codec::Auto {
+                    return Err(io::Error::other("this class uses a dedicated format"));
+                }
+                slices::record(m, tb)
+            }
         }
     }
 
@@ -122,15 +147,48 @@ impl Target {
         Ok(())
     }
 
-    pub fn verify(self, tb: &Tablebase) -> io::Result<()> {
+    pub(super) fn check_deps(self, tb: &Tablebase) -> io::Result<()> {
         let mut order = Vec::new();
         self.plan(&mut order);
+        order.pop();
         for target in order {
             if tb.has_dtz(target.key()).is_none() {
                 return Err(io::Error::other(format!("missing table {}", target.name())));
             }
         }
-        let dtz = tb.has_dtz(self.key()).expect("plan includes target");
+        Ok(())
+    }
+
+    pub fn verify(self, tb: &Tablebase) -> io::Result<()> {
+        self.check_deps(tb)?;
+        let dtz = tb
+            .has_dtz(self.key())
+            .ok_or_else(|| io::Error::other(format!("missing table {}", self.name())))?;
+        if let Self::Quad(_) = self {
+            // Compare all positions including the unknowns. The encoder
+            // checks each decoded packet against the fresh solve.
+            let expected = self.build(tb, Codec::Auto)?;
+            let mut rest = expected.as_slice();
+            for r in format::records(tb.records()) {
+                let r = r?;
+                if r.key == self.key() {
+                    rest = rest.strip_prefix(&tb.records()[r.whole]).ok_or_else(|| {
+                        io::Error::other(format!(
+                            "{} differs from regenerated records",
+                            self.name()
+                        ))
+                    })?;
+                }
+            }
+            if !rest.is_empty() {
+                return Err(io::Error::other(format!(
+                    "{} missing regenerated records",
+                    self.name()
+                )));
+            }
+            println!("Verified {} (regenerated partial records)", self.name());
+            return Ok(());
+        }
         let checked = if dtz {
             verify::bellman(self, tb)?
         } else {

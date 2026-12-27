@@ -43,6 +43,7 @@ pub(crate) enum Representation {
     },
     Dense(dense::Dense),
     Packets(Box<Packets>),
+    Slices(Range<usize>, packets::slices::Table),
 }
 
 pub(crate) struct Table {
@@ -70,7 +71,8 @@ pub struct Tablebase {
     masks: Mutex<packets::Cache>,
     distances: Mutex<packets::dtz::Cache>,
     pub(crate) wins: Memo,
-    wdl: Memo,
+    pub(crate) wdl: Memo,
+    pub(crate) slice_cache: packets::slices::Cache,
 }
 
 // A slot keeps the complete canonical address and result in one word.
@@ -159,8 +161,19 @@ impl Tablebase {
             let pos = range.start;
             let len = range.len();
             let payload = &data[range.clone()];
+            if key >= tables.len() && kind == Slices && key < format::first_key(5) {
+                tables.resize_with(key + 1, || None);
+            }
             let entry = tables.get_mut(key).ok_or_else(invalid)?;
             if kind == Distances {
+                if let Some(Table {
+                    repr: Representation::Slices(_, p),
+                    ..
+                }) = entry
+                {
+                    p.load_distances(range, payload)?;
+                    continue;
+                }
                 let Some(Table {
                     repr: Representation::Packets(p),
                     ..
@@ -201,6 +214,15 @@ impl Tablebase {
                             bits: pos..mid,
                             plies,
                         },
+                    )
+                } else if kind == Slices {
+                    let m = Material::<4>::classes()
+                        .into_iter()
+                        .find(|m| m.key() == key)
+                        .ok_or_else(invalid)?;
+                    (
+                        m.with_kings(),
+                        Representation::Slices(range, packets::slices::Table::load(m, payload)?),
                     )
                 } else if let Some(&mat) = pairs.iter().find(|m| m.key() == key) {
                     (
@@ -264,10 +286,12 @@ impl Tablebase {
             distances: Mutex::default(),
             wins: Memo::new(),
             wdl: Memo::new(),
+            slice_cache: Default::default(),
         })
     }
 
     /// Whether a material has stored or reconstructible distances.
+    /// For partial classes, coverage may depend on the position and turn.
     /// None denotes a missing class. WDL-only classes return Some(false).
     pub fn has_dtz(&self, key: usize) -> Option<bool> {
         let table = self.tables.get(key)?.as_ref()?;
@@ -276,6 +300,7 @@ impl Tablebase {
             Representation::Pawn(cache) => cache.is_some(),
             Representation::Slider { plies, .. } => plies.is_some(),
             Representation::Packets(p) => p.losses.is_some(),
+            Representation::Slices(_, p) => p.distances.is_some(),
         })
     }
 
@@ -294,6 +319,9 @@ impl Tablebase {
         for t in self.tables.iter().flatten() {
             let (w, d): (&[u8], Option<&[u8]>) = match &t.repr {
                 Representation::Draw => (&[], None),
+                Representation::Slices(r, p) => {
+                    (self.bytes(r), p.distances.as_ref().map(|d| self.bytes(d)))
+                }
                 Representation::Pawn(c) => (&[], c.as_ref().map(|_| &[][..])),
                 Representation::Slider { bits, plies } => {
                     (self.bytes(bits), plies.as_ref().map(|r| self.bytes(r)))
@@ -337,9 +365,27 @@ impl Tablebase {
         Some((self.tables.get(key)?.as_ref()?, i))
     }
 
+    pub(super) fn slice_distance(&self, board: &Board, turn: Color) -> Option<u8> {
+        let key = packets::slices::material(board)?;
+        let table = self.tables.get(key)?.as_ref()?;
+        let Representation::Slices(_, p) = &table.repr else {
+            return None;
+        };
+        p.distance(self.bytes(p.distances.as_ref()?), board, turn)
+    }
+
     pub(crate) fn lookup(&self, board: &Board, turn: Color) -> Option<Wdl> {
+        if board.occupied().count() == 6 {
+            let key = packets::slices::material(board)?;
+            let t = self.tables.get(key)?.as_ref()?;
+            return match &t.repr {
+                Representation::Slices(r, p) => p.lookup(self, self.bytes(r), board, turn),
+                _ => None,
+            };
+        }
         let (t, i) = self.locate(board, turn)?;
         match &t.repr {
+            Representation::Slices(..) => None,
             Representation::Draw => Some(Wdl::Draw),
             Representation::Pawn(_) => {
                 rules::probe_kpk(board.white(), board.black(), board.pawns(), turn)

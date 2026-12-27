@@ -6,3 +6,5 @@ mod encode;
 pub(crate) mod packets;
 #[cfg(feature = "encode")]
 pub use encode::{Encoding, ILLEGAL, Policy};
+
+pub use packets::slices;

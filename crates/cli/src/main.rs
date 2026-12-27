@@ -10,7 +10,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn probe(mut args: &[String], default: &Path) -> Result<()> {
     const HELP: &str = "usage: tablebase-3 probe [--tables FILE] [--dtz] <FEN>
-WDL assumes a reset 50-move clock. DTZ is signed in plies and is unavailable in WDL-only classes.";
+WDL assumes a reset 50-move clock. DTZ is signed in plies and may be unavailable even for known WDL.";
     let mut distance = false;
     let mut table = default;
     while let Some(arg) = args.first() {
@@ -68,8 +68,8 @@ const TARGET_HELP: &str =
     "usage: tablebase-3 generate --table NAME [--tables FILE] [--compression dense|packets]
        tablebase-3 verify --table NAME [--tables FILE]
 Rebuild one stored class and missing dependencies, or compare every canonical
-legal position using Bellman checks for DTZ tables or regeneration for WDL-only
-tables. Defaults to the active archive in data/.
+legal position. Full tables with DTZ use Bellman checks. WDL-only and partial
+tables are regenerated, including unknowns. Defaults to the active archive in data/.
 A new --tables FILE starts with the slider tables. Use a release build.";
 
 fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
@@ -110,8 +110,13 @@ fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
     }
     // Never put a five-piece class in the four-piece base when starting
     // from a smaller installation. An explicit archive is always updated in place.
-    let destination = active_archive(dir, pieces.len());
+    let destination = active_archive(dir, pieces.len().min(5));
     let path = file.unwrap_or(&destination);
+    let budget = archive_budget(dir, path)?;
+    publish(path, |out| target.generate(base, out, codec, budget))
+}
+
+fn archive_budget(dir: &Path, path: &Path) -> std::io::Result<u64> {
     let mut budget = 1_000_000_000u64;
     for n in 3..=5 {
         let other = dir.join(format!("{n}man.wdl"));
@@ -119,13 +124,15 @@ fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
             budget = budget.saturating_sub(other.metadata()?.len())
         }
     }
-    publish(path, |out| target.generate(base, out, codec, budget))
+    Ok(budget)
 }
 
 fn generate(args: &[String], dir: &Path) -> Result<()> {
-    const HELP: &str = "usage: tablebase-3 generate [--five [--jobs N]]
-Generate through four pieces. Add --five for all five-piece endings with
-selected distances. Each generation job can use around 2 GiB.
+    const HELP: &str = "usage: tablebase-3 generate [--five | --six] [--jobs N]
+Generate through four pieces. --five rebuilds complete five-piece coverage
+with selected distances. --six adds partial six-piece WDL and DTZ records
+to data/5man.wdl, generating the five-piece base first if absent. Each job
+can use around 2 GiB.
 The default is up to four jobs. Use a release build.";
     let jobs = match args {
         [] => None,
@@ -133,23 +140,37 @@ The default is up to four jobs. Use a release build.";
             println!("{HELP}\n\n{TARGET_HELP}");
             return Ok(());
         }
-        [opt] if opt == "--five" => Some(
+        [opt] if matches!(opt.as_str(), "--five" | "--six") => Some(
             std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .min(4),
         ),
-        [opt, flag, n] if opt == "--five" && flag == "--jobs" => Some(n.parse()?),
+        [opt, flag, n] if matches!(opt.as_str(), "--five" | "--six") && flag == "--jobs" => {
+            Some(n.parse()?)
+        }
         _ => return Err(HELP.into()),
     };
     if jobs == Some(0) {
         return Err("jobs must be positive".into());
     }
     fs::create_dir_all(dir)?;
+    let six = args.first().is_some_and(|s| s == "--six");
     let base = dir.join("4man.wdl");
-    publish(&base, |path| tablebase_3::generate_four().save(path))?;
-    if let Some(jobs) = jobs {
-        publish(&dir.join("5man.wdl"), |path| {
-            tablebase_3::generate_five(&base, path, jobs)
+    let archive = dir.join("5man.wdl");
+    if !six || !archive.try_exists()? {
+        publish(&base, |path| tablebase_3::generate_four().save(path))?;
+        if let Some(jobs) = jobs {
+            publish(&archive, |path| {
+                tablebase_3::generate_five(&base, path, jobs)
+            })?;
+        }
+    }
+    // Keep a single self-contained archive. Its filename denotes the
+    // highest complete layer. A failed extension leaves the base intact.
+    if six && let Some(jobs) = jobs {
+        let budget = archive_budget(dir, &archive)?;
+        publish(&archive, |path| {
+            tablebase_3::generate_six(&archive, path, jobs, budget)
         })?;
     }
     Ok(())
@@ -173,7 +194,7 @@ fn active_archive(dir: &Path, minimum: usize) -> std::path::PathBuf {
 fn main() -> Result<()> {
     const HELP: &str = "Usage: tablebase-3 <command> [options]
 
-  generate           Generate native tables in data/ (add --five for five pieces)
+  generate           Generate native tables in data/ (see --five and --six)
   verify             Verify a stored class (--table NAME)
   probe              Look up WDL or DTZ for a FEN
   benchmark          Measure Elo in paired Stockfish games

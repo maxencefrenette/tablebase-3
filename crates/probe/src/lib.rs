@@ -1,4 +1,4 @@
-//! Two- through five-man chess tablebases without castling or move counters.
+//! Two- through six-man chess tablebases without castling or move counters.
 use shakmaty::{
     Board, Chess, Color,
     Color::{Black, White},
@@ -31,7 +31,9 @@ const BLOCK: usize = 64 * 64 * 2;
 pub const BYTES: usize = (10 + 10) * BLOCK / 8;
 
 impl Tablebase {
-    /// Outcome for the side to move. Unsupported positions return an error.
+    /// Outcome for the side to move at a reset halfmove clock.
+    /// Coverage can vary with pawn placement. Unsupported positions and
+    /// positions without a proven outcome return an error, never a draw.
     pub fn probe_wdl(&self, pos: &Chess) -> Result<Wdl, &'static str> {
         let board = pos.board();
         // A legal KPvK has neither castling nor en passant rights.
@@ -62,7 +64,8 @@ impl Tablebase {
         {
             return Err("invalid tablebase board");
         }
-        self.lookup(board, turn).ok_or("material class unavailable")
+        self.lookup(board, turn)
+            .ok_or("position not covered by the loaded tables")
     }
 }
 

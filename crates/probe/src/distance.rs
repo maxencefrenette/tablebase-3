@@ -4,9 +4,23 @@ use shakmaty::{Board, Chess, Color, Position};
 impl Tablebase {
     /// Signed distance to a pawn move, capture or checkmate. Positive favors
     /// the side to move. Use -1 for an already checkmated side.
-    /// The caller applies the current halfmove count separately.
+    /// The caller applies the current halfmove count separately. Partial
+    /// classes can have a distance for just one side to move. A proven
+    /// WDL without a proven distance returns None (except draws, always 0).
     pub fn probe_dtz(&self, pos: &Chess) -> Option<i32> {
         let wdl = self.probe_wdl(pos).ok()?;
+        // Six-piece distances describe the board without en passant.
+        // A winning extra capture supersedes even an ordinary win.
+        if wdl == Wdl::Win && pos.board().occupied().count() == 6 {
+            for m in pos.en_passant_moves() {
+                let mut child = pos.clone();
+                child.play_unchecked(m);
+                crate::coverage::dependency(child.board());
+                if self.probe_wdl(&child).ok()? == Wdl::Loss {
+                    return Some(1);
+                }
+            }
+        }
         // An en passant capture can be the only legal defense.
         if wdl == Wdl::Loss
             && pos.legal_ep_square().is_some()
@@ -27,6 +41,10 @@ impl Tablebase {
     ) -> Option<i32> {
         if wdl == Wdl::Draw {
             return Some(0);
+        }
+        if board.occupied().count() == 6 {
+            let d = i32::from(self.slice_distance(board, turn)?);
+            return Some(if wdl == Wdl::Win { d } else { -d });
         }
         let (table, i) = self.locate(board, turn)?;
         let direct = match &table.repr {

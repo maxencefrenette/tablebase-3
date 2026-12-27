@@ -8,8 +8,9 @@ extern "C" {
 #endif
 
 // Call between searches with a NUL-terminated UTF-8 path and a writable limit.
-// Replaces the process-wide table. Returns its piece count (including kings)
-// and writes the maximum piece count to request. Failure unloads the table
+// Replaces the process-wide table. Returns its highest piece count (including
+// kings) and writes the maximum piece count to request. Coverage can be
+// partial even within a supported material class. Failure unloads the table
 // and sets both values to zero. Keep mapped files immutable while loaded.
 // TB3_BENCHMARK=trace requests up to seven pieces to record misses. The
 // value "plain" requests the same range without recording.
@@ -31,6 +32,8 @@ typedef int32_t Tb3Probe(uint64_t white, uint64_t black, uint64_t pawn,
                          uint64_t queen, uint64_t king, int32_t turn, int32_t ep);
 
 // Side-to-move outcome at a reset halfmove clock, +2 win, 0 draw, -2 loss.
+// Continue normal search on INT32_MAX. Missing pawn formations and
+// unresolved promotion lines return that sentinel, never a guessed score.
 Tb3Probe tb3_probe_wdl;
 
 // Signed plies to a capture, pawn move or mate. Positive favors the mover.
