@@ -8,7 +8,7 @@ use tablebase_probe::{Tablebase, format, material::Material};
 mod frontier;
 pub use frontier::render as frontier;
 
-// Three stops of Viridis, shared with the storage / Elo plot.
+// Three stops of Viridis for stacked coverage.
 const COLORS: [&str; 3] = ["#440154", "#21918c", "#fde725"];
 
 #[derive(Default, Clone, Copy)]

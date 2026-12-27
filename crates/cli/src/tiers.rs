@@ -25,10 +25,18 @@ pub fn path(dir: &Path, name: &str) -> Result<PathBuf> {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
+struct Tier {
+    pieces: Vec<usize>,
+    classes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Plan {
-    small: Vec<String>,
-    medium: Vec<String>,
-    large: Vec<String>,
+    move_dependencies_forward: bool,
+    small: Tier,
+    medium: Tier,
+    large: Tier,
 }
 
 fn classes(tb: &Tablebase) -> Result<BTreeMap<usize, Target>> {
@@ -50,12 +58,21 @@ fn classes(tb: &Tablebase) -> Result<BTreeMap<usize, Target>> {
 
 impl Plan {
     fn allocation(&self, classes: &BTreeMap<usize, Target>) -> Result<BTreeMap<usize, usize>> {
+        let mut defaults = BTreeMap::new();
         let mut explicit = BTreeMap::new();
-        for (i, names) in [&self.small, &self.medium, &self.large]
+        for (i, tier) in [&self.small, &self.medium, &self.large]
             .into_iter()
             .enumerate()
         {
-            for name in names {
+            for &count in &tier.pieces {
+                if !(3..=6).contains(&count) {
+                    return Err(format!("unsupported piece count {count}").into());
+                }
+                if defaults.insert(count, i).is_some() {
+                    return Err(format!("{count} pieces listed more than once").into());
+                }
+            }
+            for name in &tier.classes {
                 let target = Target::from_pieces(&crate::positions::material(name)?)?;
                 if !classes.contains_key(&target.key()) {
                     return Err(format!("{name} is missing from the input archive").into());
@@ -67,19 +84,32 @@ impl Plan {
         }
         let mut allocation = BTreeMap::new();
         for (&key, &t) in classes {
-            let default = match t {
-                Target::Slider(_) | Target::Pair(_) => 0,
-                Target::Triple(_) => 1,
-                Target::Quad(_) => 2,
+            let count = match t {
+                Target::Slider(_) => 3,
+                Target::Pair(_) => 4,
+                Target::Triple(_) => 5,
+                Target::Quad(_) => 6,
             };
-            let tier = explicit.get(&key).copied().unwrap_or(default);
+            let &tier = explicit
+                .get(&key)
+                .or_else(|| defaults.get(&count))
+                .ok_or_else(|| format!("no tier for {} ({count} pieces)", t.name()))?;
+            if count == 3 && tier != 0 {
+                return Err(format!("{} is required in the base archive", t.name()).into());
+            }
+            allocation.insert(key, tier);
+        }
+        for (&key, &t) in classes {
+            let tier = allocation[&key];
             let mut order = Vec::new();
             t.plan(&mut order);
             for dep in order {
-                if !classes.contains_key(&dep.key()) {
-                    return Err(format!("{} requires {}", t.name(), dep.name()).into());
-                }
-                if explicit.get(&dep.key()).is_some_and(|&d| d > tier) {
+                let entry = allocation
+                    .get_mut(&dep.key())
+                    .ok_or_else(|| format!("{} requires {}", t.name(), dep.name()))?;
+                if *entry > tier
+                    && (!self.move_dependencies_forward || explicit.contains_key(&dep.key()))
+                {
                     return Err(format!(
                         "{} requires {} in {} or earlier",
                         t.name(),
@@ -88,7 +118,6 @@ impl Plan {
                     )
                     .into());
                 }
-                let entry = allocation.entry(dep.key()).or_insert(tier);
                 *entry = (*entry).min(tier);
             }
         }
@@ -155,13 +184,13 @@ pub fn rebuild(dir: &Path, solve: impl FnOnce(&Path, &Path) -> Result<()>) -> Re
     fs::create_dir(&stage)?;
     let archive = stage.join("solved.wdl");
     let result = solve(&stage, &archive)
-        .and_then(|_| pack(&archive, dir, &workspace_root().join("tiers.json")));
+        .and_then(|_| pack(&archive, dir, &workspace_root().join("tiers.yaml")));
     fs::remove_dir_all(stage)?;
     result
 }
 
 pub fn pack(input: &Path, dir: &Path, config: &Path) -> Result<()> {
-    let plan = serde_json::from_slice(&fs::read(config)?)?;
+    let plan = serde_yaml_ng::from_slice(&fs::read(config)?)?;
     let tb = Tablebase::load(input)?;
     fs::create_dir_all(dir)?;
     // One publisher per installation. Keep hard links for rollback if
@@ -200,12 +229,12 @@ pub fn run(args: &[String], default: &Path, dir: &Path) -> Result<()> {
     const HELP: &str =
         "Usage: tablebase-3 generate --tiers [--tables FILE] [--plan FILE] [--out DIR]
 Partition the active archive into nested layers without solving positions.
-Default plan: tiers.json. Four pieces and below start in small, five in
-medium, six in large. Named classes override these defaults, bringing all
-dependencies forward. The only size limit is 1 GB across all three files.";
+Default plan: tiers.yaml. Each tier lists piece counts and optional classes.
+Named classes override piece counts. Set move_dependencies_forward to false
+to reject missing prerequisites in earlier tiers. The combined limit is 1 GB.";
     let mut input = default;
     let mut output = dir;
-    let mut plan = workspace_root().join("tiers.json");
+    let mut plan = workspace_root().join("tiers.yaml");
     if matches!(args,[a] if a=="--help"||a=="-h") {
         println!("{HELP}");
         return Ok(());
@@ -238,21 +267,39 @@ mod tests {
         target("KRPvKR").plan(&mut targets);
         target("KQPvKQ").plan(&mut targets);
         let classes = targets.into_iter().map(|t| (t.key(), t)).collect();
-        let mut plan = Plan {
-            small: vec!["KRPvKR".into()],
-            ..Plan::default()
-        };
+        let mut plan: Plan = serde_yaml_ng::from_str(
+            "move_dependencies_forward: true\nsmall: {pieces: [3,4], classes: [KRPvKR]}\nmedium: {pieces: [5]}\nlarge: {pieces: [6]}"
+        ).unwrap();
         let placement = plan.allocation(&classes).unwrap();
         for name in ["KRPvKR", "KQRvKR", "KRNvKR", "KRvKR"] {
             assert_eq!(placement[&target(name).key()], 0);
         }
         assert_eq!(placement[&target("KQPvKQ").key()], 1);
-        plan.large.push("KRNvKR".into());
+        plan.move_dependencies_forward = false;
         assert!(plan.allocation(&classes).is_err());
-        plan.large = vec!["KRvKRP".into()];
+        plan.move_dependencies_forward = true;
+        plan.large.classes.push("KRNvKR".into());
         assert!(plan.allocation(&classes).is_err());
-        plan.large = vec!["KPPvKP".into()];
+        plan.large.classes = vec!["KRvKRP".into()];
         assert!(plan.allocation(&classes).is_err());
+        plan.large.classes = vec!["KPPvKP".into()];
+        assert!(plan.allocation(&classes).is_err());
+    }
+
+    #[test]
+    fn piece_counts_come_from_the_plan() -> Result<()> {
+        let mut plan: Plan = serde_yaml_ng::from_str(
+            "move_dependencies_forward: true\nsmall: {pieces: [3]}\nmedium: {pieces: [4]}\nlarge: {pieces: [5,6]}",
+        )?;
+        let t = target("KRvKR");
+        let classes = BTreeMap::from([(t.key(), t)]);
+        assert_eq!(plan.allocation(&classes)?[&t.key()], 1);
+        plan.small.pieces.push(4);
+        assert!(plan.allocation(&classes).is_err());
+        plan.small.pieces.clear();
+        plan.medium.pieces.clear();
+        assert!(plan.allocation(&classes).is_err());
+        Ok(())
     }
 
     #[test]
@@ -290,8 +337,12 @@ mod tests {
         fs::create_dir(&stage)?;
         let result = (|| -> Result<()> {
             // Keep one class in large even when using a five-piece fixture.
-            let config = stage.join("alternative.json");
-            let original = r#"{"small":["KQPvKQ"],"large":["KPPPvK"]}"#;
+            let config = stage.join("alternative.yaml");
+            let original = "move_dependencies_forward: true
+small: {pieces: [3, 4], classes: [KQPvKQ]}
+medium: {pieces: [5]}
+large: {pieces: [6], classes: [KPPPvK]}
+";
             fs::write(&config, original)?;
             pack(&input, &stage, &config)?;
             let mut seen = BTreeMap::new();
@@ -317,7 +368,7 @@ mod tests {
             }
             assert_eq!(seen, fingerprints(&input)?);
             let large = stage.join("large.wdl");
-            fs::write(&config, r#"{"small":["KRPvKR"],"large":["KPPPvK"]}"#)?;
+            fs::write(&config, original.replace("KQPvKQ", "KRPvKR"))?;
             pack(&large, &stage, &config)?;
             assert_ne!(hashes(), expected);
             fs::write(&config, original)?;

@@ -1,0 +1,16 @@
+move_dependencies_forward: true
+
+small:
+  pieces: [3, 4]
+  classes:
+    - KRPvKR
+    - KPPPvK
+    - KNPvKN
+    - KQPvKN
+    - KQPvKB
+
+medium:
+  pieces: [5]
+
+large:
+  pieces: [6]
