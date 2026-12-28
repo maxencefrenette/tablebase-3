@@ -62,7 +62,7 @@ Run mise run benchmark-setup once to get started.
   --no-underpromotions Allow queen promotions only when filtering starts.
   --captures-only Exclude starts requiring promotions to reach NAME.
   --count         Show eligibility without running games.
-  --engine FILE   Stockfish binary (default target/release/stockfish-12-classical).
+  --engine FILE   Stockfish binary (default target/release/stockfish-12-nnue).
   --tier NAME     Use small, medium or large (default largest installed).
   --tables FILE   Candidate tablebase instead of --tier.
   --baseline-tables FILE  Compare against an earlier version.

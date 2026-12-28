@@ -2,7 +2,7 @@
 rust = "1.100.1"
 
 [tasks.stockfish]
-description = "Build Stockfish 12 classical with the Rust tablebase library"
+description = "Build Stockfish 12 NNUE with the Rust tablebase library"
 run = "sh scripts/build-stockfish.sh"
 
 [tasks.benchmark-setup]

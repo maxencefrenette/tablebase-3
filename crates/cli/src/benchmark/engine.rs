@@ -183,5 +183,5 @@ impl Engine {
 }
 
 pub(super) fn default_binary() -> PathBuf {
-    crate::workspace_root().join("target/release/stockfish-12-classical")
+    crate::workspace_root().join("target/release/stockfish-12-nnue")
 }
