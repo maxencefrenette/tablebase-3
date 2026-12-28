@@ -755,7 +755,7 @@ fn visit_tile(
     .unwrap();
 }
 
-fn distances<const N: usize>(
+pub(in crate::compression) fn distances<const N: usize>(
     data: &[u8],
     mat: Material<N>,
     budget: u32,

@@ -45,6 +45,7 @@ pub enum Kind {
     Slices = 6,
     Rows = 7,
     ZstdRows = 8,
+    Nnue = 9,
 }
 
 impl TryFrom<u32> for Kind {
@@ -59,6 +60,7 @@ impl TryFrom<u32> for Kind {
             6 => Ok(Self::Slices),
             7 => Ok(Self::Rows),
             8 => Ok(Self::ZstdRows),
+            9 => Ok(Self::Nnue),
             _ => Err(invalid()),
         }
     }

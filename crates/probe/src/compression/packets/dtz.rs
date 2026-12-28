@@ -101,16 +101,7 @@ fn tile_of(i: usize, count: usize) -> usize {
     region(i / 64, white) * black + region(i % 64, black)
 }
 
-/// Visit one tile up to the supplied row limit. Zero denotes an absent
-/// neighbor, one denotes mate. Keep the nearest previous loss along each
-/// of the four king coordinates.
-pub fn walk(
-    rows: &[u64],
-    count: usize,
-    tile: usize,
-    winner: Option<Color>,
-    mut visit: impl FnMut(usize, Neighbors, usize) -> Option<u8>,
-) -> Option<()> {
+fn tile_bounds(count: usize, tile: usize) -> (usize, usize, usize, u64) {
     let (white, black) = subdivisions(count);
     let mask = match black {
         1 => !0,
@@ -121,6 +112,65 @@ pub fn walk(
     let w = if white == 4 { 4 } else { 8 };
     let h = if white == 1 { 8 } else { 4 };
     let start = (tile * w / 8) * h * 8 + (tile * w % 8);
+    (start, w, h, mask)
+}
+
+/// Old codecs return a complete mask on a cache miss. Neural WDL can
+/// instead refine the legal squares in just the rows about to be read.
+pub(crate) struct LossMask<'a> {
+    rows: &'a mut Plane,
+    fresh: bool,
+    count: usize,
+    part: usize,
+    range: std::ops::Range<usize>,
+}
+impl LossMask<'_> {
+    pub fn full(self, load: impl FnOnce() -> Option<Plane>) -> Option<()> {
+        if self.fresh {
+            *self.rows = load()?;
+        }
+        Some(())
+    }
+    pub fn refine(
+        self,
+        legal: impl FnOnce() -> Plane,
+        mut loss: impl FnMut(usize) -> Option<bool>,
+    ) -> Option<()> {
+        if self.fresh {
+            *self.rows = legal();
+        }
+        let (start, w, h, mask) = tile_bounds(self.count, self.part);
+        for y in 0..h {
+            for x in 0..w {
+                let r = start + 8 * y + x;
+                if !self.range.contains(&r) {
+                    continue;
+                }
+                let mut bits = self.rows[r] & mask;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if !loss(64 * r + b)? {
+                        self.rows[r] &= !(1 << b);
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Visit one tile up to the supplied row limit. Zero denotes an absent
+/// neighbor, one denotes mate. Keep the nearest previous loss along each
+/// of the four king coordinates.
+pub fn walk(
+    rows: &[u64],
+    count: usize,
+    tile: usize,
+    winner: Option<Color>,
+    mut visit: impl FnMut(usize, Neighbors, usize) -> Option<u8>,
+) -> Option<()> {
+    let (start, w, h, mask) = tile_bounds(count, tile);
     let mut columns = [0; 64];
     let mut ranks = [0; 512];
     let mut prev = [0u8; 65];
@@ -322,16 +372,12 @@ impl Entry {
         tag: u8,
         key: usize,
         i: usize,
-        losses: impl FnOnce() -> Option<Plane>,
+        losses: impl FnOnce(LossMask<'_>) -> Option<()>,
     ) -> Option<u8> {
-        if self.key != key {
-            self.rows = losses()?;
+        let fresh = self.key != key;
+        if fresh {
             self.decoded = [0; 16];
-            self.key = key;
-        }
-        // Non-loss cells can still contain values from a previous packet.
-        if self.rows[i / 64] >> (i % 64) & 1 == 0 {
-            return None;
+            self.key = usize::MAX;
         }
         let count = tiles(tag);
         let part = tile_of(i, count);
@@ -345,6 +391,14 @@ impl Entry {
             } else {
                 64
             };
+            losses(LossMask {
+                rows: &mut self.rows,
+                fresh,
+                count,
+                part,
+                range: self.decoded[part] as usize..end,
+            })?;
+            self.key = key;
             let winner = winner(dist.keys.len(), key);
             walk(&self.rows[..end], count, part, winner, |j, n, k| {
                 let v = n.recover(decoder.read(dist.keys[k]))?;
@@ -355,6 +409,10 @@ impl Entry {
                 return None;
             }
             self.decoded[part] = end as u8;
+        }
+        // Non-loss cells can still contain values from a previous packet.
+        if self.rows[i / 64] >> (i % 64) & 1 == 0 {
+            return None;
         }
         self.values[i].checked_sub(1)
     }
@@ -383,7 +441,7 @@ impl Cache {
         data: &[u8],
         mat: Material<N>,
         i: usize,
-        losses: impl FnOnce() -> Option<Plane>,
+        losses: impl FnOnce(LossMask<'_>) -> Option<()>,
     ) -> Option<u8>
     where
         Material<N>: Indexed<N>,
@@ -438,7 +496,7 @@ mod tests {
             }
             rows
         });
-        for (name, keys) in [("KQPvKQ", KEYS), ("KRPvKR", LOCAL_KEYS)] {
+        for (name, keys) in [("KQQvKQ", KEYS), ("KRPvKR", LOCAL_KEYS)] {
             let mat = Material::<3>::classes()
                 .into_iter()
                 .find(|m| m.name() == name)
@@ -451,7 +509,9 @@ mod tests {
             assert_eq!(distances.keys.len(), keys);
             let mut cache = Cache::default();
             for (i, &v) in values.iter().enumerate() {
-                let actual = cache.lookup(&distances, payload, mat, i, || Some(masks[i / SIDE]));
+                let actual = cache.lookup(&distances, payload, mat, i, |mask| {
+                    mask.full(|| Some(masks[i / SIDE]))
+                });
                 assert_eq!(actual, (v != 0).then_some(v / 2), "{name} index {i}");
             }
         }
@@ -498,6 +558,38 @@ mod tests {
     }
 
     #[test]
+    fn lazy_masks_only_evaluate_each_tile_prefix_once() {
+        for count in [1, 2, 4, 8, 16] {
+            let mut rows = [0; 64];
+            let mut visits = [0; SIDE];
+            for part in 0..count {
+                for range in [0..22, 22..64] {
+                    let mask = LossMask {
+                        rows: &mut rows,
+                        fresh: part == 0 && range.start == 0,
+                        count,
+                        part,
+                        range,
+                    };
+                    mask.refine(
+                        || [!0; 64],
+                        |i| {
+                            assert_eq!(tile_of(i, count), part);
+                            visits[i] += 1;
+                            Some(i % 3 == 0)
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(visits.iter().all(|&n| n == 1));
+            for i in 0..SIDE {
+                assert_eq!(rows[i / 64] >> (i % 64) & 1 != 0, i % 3 == 0);
+            }
+        }
+    }
+
+    #[test]
     fn repeated_queries_use_the_tile_prefix_and_evict_old_distances() {
         // Symbol 4 copies the reference distance (3 with no neighbors).
         let mut model = [0; 512];
@@ -510,22 +602,22 @@ mod tests {
         let mut entry = Entry::new();
         let packet = &[0];
         assert_eq!(
-            entry.read(&dist, packet, PACKED, 1, 127, || Some([!0; 64])),
+            entry.read(&dist, packet, PACKED, 1, 127, |m| m.full(|| Some([!0; 64]))),
             Some(2)
         );
         assert_eq!(entry.decoded[0], 2);
         assert_eq!(
-            entry.read(&dist, packet, PACKED, 1, 0, || unreachable!()),
+            entry.read(&dist, packet, PACKED, 1, 0, |m| m.full(|| unreachable!())),
             Some(2)
         );
         assert_eq!(entry.decoded[0], 2);
         assert_eq!(
-            entry.read(&dist, packet, PACKED, 1, 130, || unreachable!()),
+            entry.read(&dist, packet, PACKED, 1, 130, |m| m.full(|| unreachable!())),
             Some(2)
         );
         assert_eq!(entry.decoded[0], 64);
         assert_eq!(
-            entry.read(&dist, packet, PACKED, 2, 130, || Some([0; 64])),
+            entry.read(&dist, packet, PACKED, 2, 130, |m| m.full(|| Some([0; 64]))),
             None
         );
     }

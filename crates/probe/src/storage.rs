@@ -2,7 +2,7 @@
 use crate::format::{self, Kind, Kind::*, OVERHEAD, Writer, invalid, record};
 use crate::{
     BYTES, Wdl,
-    compression::{dense, packets},
+    compression::{dense, nnue, packets},
     format::packet,
     index::{self, Indexed},
     material::{Material, material_name},
@@ -81,6 +81,7 @@ enum Geometry {
     Triple(Material<3>),
 }
 enum Masks {
+    Neural(nnue::Table),
     Packed(packets::Outcomes),
     Rows(packets::rows::Rows),
 }
@@ -89,7 +90,7 @@ impl Masks {
     fn has_losses(&self) -> bool {
         match self {
             Self::Packed(p) => p.has_losses(),
-            Self::Rows(_) => true,
+            Self::Rows(_) | Self::Neural(_) => true,
         }
     }
 }
@@ -524,21 +525,28 @@ where
             data,
             mat.layout().len(),
         )?)),
-        Outcomes | BareKing | Rows | ZstdRows => Ok(Representation::Packets(Box::new(Packets {
-            geometry,
-            wdl: range,
-            outcomes: if matches!(kind, Rows | ZstdRows) {
-                let load = if kind == ZstdRows {
-                    packets::rows::Rows::compressed
+        Outcomes | BareKing | Rows | ZstdRows | Nnue => {
+            Ok(Representation::Packets(Box::new(Packets {
+                geometry,
+                wdl: range,
+                outcomes: if kind == Nnue {
+                    if mat.name() != "KQPvKQ" {
+                        return Err(invalid());
+                    }
+                    Masks::Neural(nnue::Table::load(data, mat.layout().len() / packet::SIDE)?)
+                } else if matches!(kind, Rows | ZstdRows) {
+                    let load = if kind == ZstdRows {
+                        packets::rows::Rows::compressed
+                    } else {
+                        packets::rows::Rows::load
+                    };
+                    Masks::Rows(load(data, mat.layout().len() / packet::SIDE)?)
                 } else {
-                    packets::rows::Rows::load
-                };
-                Masks::Rows(load(data, mat.layout().len() / packet::SIDE)?)
-            } else {
-                Masks::Packed(packets::Outcomes::load(mat, data, kind == BareKing)?)
-            },
-            losses: None,
-        }))),
+                    Masks::Packed(packets::Outcomes::load(mat, data, kind == BareKing)?)
+                },
+                losses: None,
+            })))
+        }
         _ => Err(invalid()),
     }
 }
@@ -557,6 +565,10 @@ impl Packets {
     {
         let data = tb.bytes(&self.wdl);
         let outcomes = match &self.outcomes {
+            Masks::Neural(net) => {
+                let extra = mat.layout().planes[i / index::PLANE].extra;
+                return net.lookup(data, i, std::array::from_fn(|k| extra[k].to_usize()));
+            }
             Masks::Packed(p) => p,
             Masks::Rows(rows) => {
                 return match rows.lookup(data, i) {
@@ -594,17 +606,32 @@ impl Packets {
         tb.distances
             .lock()
             .unwrap()
-            .lookup(dist, tb.bytes(range), mat, i, || {
+            .lookup(dist, tb.bytes(range), mat, i, |mask| {
                 let data = tb.bytes(&self.wdl);
                 let packet = i / packet::SIDE;
                 match &self.outcomes {
-                    Masks::Packed(p) => p.losses(data, &tb.masks, mat, packet),
-                    Masks::Rows(rows) => Some(packets::dtz::legal_losses(
-                        mat,
-                        packet,
-                        &rows.losses(data, packet),
-                        true,
-                    )),
+                    Masks::Neural(net) => {
+                        let extra = mat.layout().planes[packet / 2].extra;
+                        let squares = std::array::from_fn(|k| extra[k].to_usize());
+                        mask.refine(
+                            || packets::dtz::legal_losses(mat, packet, &[!0; 64], false),
+                            |j| {
+                                Some(
+                                    net.lookup(data, packet * packet::SIDE + j, squares)?
+                                        == Wdl::Loss,
+                                )
+                            },
+                        )
+                    }
+                    Masks::Packed(p) => mask.full(|| p.losses(data, &tb.masks, mat, packet)),
+                    Masks::Rows(rows) => mask.full(|| {
+                        Some(packets::dtz::legal_losses(
+                            mat,
+                            packet,
+                            &rows.losses(data, packet),
+                            true,
+                        ))
+                    }),
                 }
             })
     }

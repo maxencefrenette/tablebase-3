@@ -27,6 +27,8 @@ pub enum Encoding {
     Packets(Policy),
     /// Direct row dictionary with the usual packed distances.
     Rows,
+    /// Quantized WDL with exact corrections and standard packed DTZ.
+    Nnue,
 }
 impl Encoding {
     pub fn encode<const N: usize>(
@@ -41,6 +43,12 @@ impl Encoding {
         match self {
             Self::Dense => super::dense::encode(mat.key(), data),
             Self::Packets(policy) => super::packets::encode::encode(policy, mat, data, resets),
+            Self::Nnue => {
+                let wdl = super::nnue::encode(mat, data)?;
+                let mut out = crate::format::record(mat.key(), crate::format::Kind::Nnue, &wdl);
+                super::packets::encode::distances(data, mat, tile_budget(mat), &mut out)?;
+                Ok(out)
+            }
             Self::Rows => super::packets::encode::rows(mat, data, resets),
         }
     }
@@ -49,6 +57,8 @@ impl Encoding {
         // Small classes fit in memory. Override individual materials here.
         if N <= 2 {
             Self::Dense
+        } else if mat.name() == "KQPvKQ" {
+            Self::Nnue
         } else if matches!(
             mat.name().as_str(),
             "KPPvKP" | "KPPvKR" | "KRPvKP" | "KRPvKR" | "KRRvKR"

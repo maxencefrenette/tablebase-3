@@ -3,6 +3,7 @@
 pub mod dense;
 #[cfg(feature = "encode")]
 mod encode;
+pub(crate) mod nnue;
 pub(crate) mod packets;
 #[cfg(feature = "encode")]
 pub use encode::{Encoding, ILLEGAL, Policy};
