@@ -72,11 +72,11 @@ pub unsafe extern "C" fn tb3_load(path: *const c_char, limit: &mut i32) -> i32 {
 /// `root_pieces` counts both kings and all other pieces on the actual board.
 /// `limit` is the engine's remaining ceiling after applying its settings,
 /// the limit from [`tb3_load`] and root move ranking. Zero disables probing.
-/// Keep the small tables active throughout search. Consult the larger
-/// compressed classes when at most seven pieces remain at the root.
+/// A search can trade down into any loaded class even from a full board.
+/// Keep the entire requested range, including misses in coverage traces.
 #[unsafe(no_mangle)]
-pub extern "C" fn tb3_probe_limit(root_pieces: i32, limit: i32) -> i32 {
-    if root_pieces > 7 { limit.min(4) } else { limit }
+pub extern "C" fn tb3_probe_limit(_root_pieces: i32, limit: i32) -> i32 {
+    limit
 }
 
 fn color(turn: i32) -> Option<Color> {
@@ -209,17 +209,10 @@ pub extern "C" fn tb3_probe_wdl(
         ep,
         'w',
     );
-    let table = TABLE.read().unwrap();
-    let Some(tb) = table.as_ref() else {
-        return i32::MAX;
-    };
     let count = (white | black).count_ones() as usize;
-    if count > tb.max_pieces() {
-        return i32::MAX;
-    }
     // All six-piece records have two pawns and one mobile piece
-    // (apart from the king) on each side. Reject other captures before
-    // constructing a board or sorting pieces.
+    // (apart from the king) on each side. Reject unsupported material
+    // before locking the table or constructing a board.
     if count == 6 {
         let mobile = !(pawn | king);
         if pawn.count_ones() != 2
@@ -228,6 +221,13 @@ pub extern "C" fn tb3_probe_wdl(
         {
             return i32::MAX;
         }
+    }
+    let table = TABLE.read().unwrap();
+    let Some(tb) = table.as_ref() else {
+        return i32::MAX;
+    };
+    if count > tb.max_pieces() {
+        return i32::MAX;
     }
     match tb.probe_wdl_stockfish(
         white, black, pawn, knight, bishop, rook, queen, king, turn, ep,
@@ -282,10 +282,10 @@ mod tests {
 
     #[test]
     fn search_limit_respects_the_engine_and_trace_ceiling() {
-        for limit in [0, 3, 4, 5, 7] {
-            assert_eq!(tb3_probe_limit(7, limit), limit);
-            assert_eq!(tb3_probe_limit(8, limit), limit.min(4));
-            assert_eq!(tb3_probe_limit(32, limit), limit.min(4));
+        for root in [5, 7, 8, 12, 32] {
+            for limit in [0, 3, 4, 5, 6, 7] {
+                assert_eq!(tb3_probe_limit(root, limit), limit);
+            }
         }
     }
 }

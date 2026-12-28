@@ -17,9 +17,11 @@ impl Distances {
         if f.mobile != [Rook, Bishop] || f.pieces != [Pawn.of(White), Pawn.of(Black)] {
             return None;
         }
-        // The long conversions observed in timed games cluster around
-        // blocked pawns and rook pawns. Coordinates are canonical.
+        // Long conversions cluster around blocked pawns and rook pawns.
+        // A bishop on its own pawn's color can defend a blockade from afar.
+        // Coordinates are canonical.
         let dark = match f.squares {
+            [A3, A4] | [A4, A5] | [C4, C5] => f.squares[1].is_dark(),
             [B2, A6] | [B3, A5] | [B5, B7] | [A4, B6] | [B3, B4] | [A2, A3] => true,
             [A5, A6] | [B2, A5] | [A3, A5] | [B6, B7] => false,
             _ => return None,

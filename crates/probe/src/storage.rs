@@ -253,6 +253,8 @@ impl Tablebase {
                 else {
                     return Err(invalid());
                 };
+                // Exact loss masks can be probed on their own. Their optional
+                // distance stream must follow the masks, possibly in a later layer.
                 if p.losses.is_some() || !p.outcomes.has_losses() {
                     return Err(invalid());
                 }
@@ -325,13 +327,6 @@ impl Tablebase {
             };
             dtz &= plies.is_some();
         }
-        for t in tables.iter().flatten() {
-            if let Representation::Packets(p) = &t.repr
-                && p.outcomes.has_losses() != p.losses.is_some()
-            {
-                return Err(invalid());
-            }
-        }
         // These exact classes require no payload. Pawn distances use the
         // slider tables for promotion and are initialized on demand.
         for role in [None, Some(Pawn), Some(Knight), Some(Bishop)] {
@@ -390,6 +385,7 @@ impl Tablebase {
     /// Expose per-class payloads to benchmark coverage and change detection.
     pub fn visit_payloads(&self, mut visit: impl FnMut(&str, &[u8], Option<&[u8]>)) {
         for t in self.tables.iter().flatten() {
+            let expanded;
             let (w, d): (&[u8], Option<&[u8]>) = match &t.repr {
                 Representation::Draw => (&[], None),
                 Representation::Slices(r, p) => {
@@ -399,7 +395,10 @@ impl Tablebase {
                 Representation::Slider { bits, plies } => {
                     (self.bytes(bits), plies.as_ref().map(|r| self.bytes(r)))
                 }
-                Representation::Dense(t) => (&t.bits, Some(&t.losses.plies)),
+                Representation::Dense(t) => {
+                    expanded = t.losses.expand();
+                    (&t.bits, Some(&expanded))
+                }
                 Representation::Packets(p) => (
                     self.bytes(&p.wdl),
                     p.losses.as_ref().map(|(r, _)| self.bytes(r)),
@@ -525,14 +524,16 @@ where
             data,
             mat.layout().len(),
         )?)),
-        Outcomes | BareKing | Rows => Ok(Representation::Packets(Box::new(Packets {
+        Outcomes | BareKing | Rows | ZstdRows => Ok(Representation::Packets(Box::new(Packets {
             geometry,
             wdl: range,
-            outcomes: if kind == Rows {
-                Masks::Rows(packets::rows::Rows::load(
-                    data,
-                    mat.layout().len() / packet::SIDE,
-                )?)
+            outcomes: if matches!(kind, Rows | ZstdRows) {
+                let load = if kind == ZstdRows {
+                    packets::rows::Rows::compressed
+                } else {
+                    packets::rows::Rows::load
+                };
+                Masks::Rows(load(data, mat.layout().len() / packet::SIDE)?)
             } else {
                 Masks::Packed(packets::Outcomes::load(mat, data, kind == BareKing)?)
             },

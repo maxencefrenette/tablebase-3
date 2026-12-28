@@ -1,6 +1,6 @@
 //! One plane per symmetry orbit of the non-kings. The solver always
 //! indexes by side, white king, black king. File adapters handle wire order.
-use crate::material::{Material, code};
+use crate::material::{Material, ROLES};
 use shakmaty::{Board, Color, Color::*, Role::Pawn, Square};
 use std::sync::OnceLock;
 
@@ -186,24 +186,45 @@ pub(crate) fn coordinates<const N: usize>(
     board: &Board,
     mut turn: Color,
 ) -> (Material<N>, [Square; N], [Square; 2], Color) {
+    const { assert!(N == 2 || N == 3) }
+    // Bit planes for the role index in ROLES. Pawns are 000, knights
+    // 001, bishops 010, rooks 011 and queens 100. Sort by material code
+    // with the square in the low bits to keep identical pieces together.
+    let low = board.knights() | board.rooks();
+    let mid = board.bishops() | board.rooks();
     let mut squares = (board.occupied() ^ board.kings()).into_iter();
-    let mut p = [(); N].map(|_| {
+    let mut men = [(); N].map(|_| {
         let sq = squares.next().unwrap();
-        (board.piece_at(sq).unwrap(), sq)
+        let role = u32::from(low.contains(sq))
+            | (u32::from(mid.contains(sq)) << 1)
+            | (u32::from(board.queens().contains(sq)) << 2);
+        (role << 7) | (u32::from(board.black().contains(sq)) << 6) | u32::from(sq)
     });
     let mut kings = [board.king_of(White).unwrap(), board.king_of(Black).unwrap()];
-    if Material::reversed(&p.map(|(piece, _)| piece)) {
-        for (piece, sq) in &mut p {
-            piece.color = !piece.color;
-            *sq = sq.flip_vertical();
+    // Same canonical orientation as Material::reversed for two or three
+    // extra pieces. If counts tie, the lowest material code goes first.
+    let reverse = if N == 2 {
+        men[0].min(men[1]) & 64 != 0
+    } else {
+        board.black().count() > 2
+    };
+    if reverse {
+        for man in &mut men {
+            *man ^= 64 | 56; // Exchange colors and reflect the rank.
         }
         kings.reverse();
         kings = kings.map(Square::flip_vertical);
         turn = !turn;
     }
-    p.sort_unstable_by_key(|(piece, _)| code(*piece));
-    let m = Material(p.map(|(piece, _)| piece));
-    (m, p.map(|(_, sq)| sq), kings, turn)
+    men.sort_unstable();
+    let pieces =
+        men.map(|man| ROLES[(man >> 7) as usize].of(if man & 64 == 0 { White } else { Black }));
+    (
+        Material(pieces),
+        men.map(|man| Square::new(man & 63)),
+        kings,
+        turn,
+    )
 }
 
 /// Canonical slot of a legal board with N non-kings.
@@ -218,6 +239,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitboard_coordinates_preserve_material_and_colors() {
+        fn check<const N: usize>(squares: [Square; N]) {
+            for mat in Material::<N>::classes() {
+                let mut board = Board::empty();
+                board.set_piece_at(Square::A1, shakmaty::Role::King.of(White));
+                board.set_piece_at(Square::B8, shakmaty::Role::King.of(Black));
+                for (sq, piece) in squares.into_iter().zip(mat.pieces()) {
+                    board.set_piece_at(sq, piece);
+                }
+                for _ in 0..2 {
+                    let (m, extra, kings, side) = coordinates::<N>(&board, White);
+                    assert_eq!(m, mat);
+                    let mut expected = board.clone();
+                    if side == Black {
+                        expected.mirror();
+                    }
+                    assert_eq!(kings, [White, Black].map(|c| expected.king_of(c).unwrap()));
+                    for (sq, piece) in extra.into_iter().zip(m.pieces()) {
+                        assert_eq!(expected.remove_piece_at(sq), Some(piece));
+                    }
+                    board.mirror();
+                }
+            }
+        }
+        check([Square::D5, Square::B2]);
+        check([Square::G6, Square::B4, Square::F2]);
+    }
 
     fn check_shapes<const N: usize>() {
         let classes = Material::<N>::classes();

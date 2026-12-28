@@ -118,23 +118,31 @@ impl Target {
         }
     }
 
+    // A fresh solve can need promotions from later tiers. Verification can
+    // seed the traversal with classes whose own promotions aren't needed.
+    fn complete(self, original: &Tablebase, mut order: Vec<Self>) -> io::Result<Option<Tablebase>> {
+        let mut extra = None;
+        self.plan(&mut order);
+        order.pop();
+        for dep in order {
+            let tb = extra.as_ref().unwrap_or(original);
+            if tb.has_dtz(dep.key()).is_none() {
+                let section = dep.build(tb, Codec::Auto)?;
+                let mut records = tb.streams().collect::<Vec<_>>().concat();
+                records.extend(section);
+                extra = Some(Tablebase::from_records(records)?);
+            }
+        }
+        Ok(extra)
+    }
+
     pub fn generate(self, base: &Path, out: &Path, codec: Codec, budget: u64) -> io::Result<()> {
-        let mut tb = if base.try_exists()? {
+        let tb = if base.try_exists()? {
             Tablebase::load(base)?
         } else {
             sliders::sliders(true)
         };
-        let mut order = Vec::new();
-        self.plan(&mut order);
-        order.pop();
-        for dep in order {
-            if tb.has_dtz(dep.key()).is_none() {
-                let section = dep.build(&tb, Codec::Auto)?;
-                let mut records = tb.streams().collect::<Vec<_>>().concat();
-                records.extend(section);
-                tb = Tablebase::from_records(records)?;
-            }
-        }
+        let tb = self.complete(&tb, Vec::new())?.unwrap_or(tb);
         let section = self.build(&tb, codec)?;
         let mut writer = format::Writer::new(File::create_new(out)?)?;
         writer.replace(tb.streams(), self.key(), &section)?;
@@ -160,10 +168,12 @@ impl Target {
     }
 
     pub fn verify(self, tb: &Tablebase) -> io::Result<()> {
-        self.check_deps(tb)?;
         let dtz = tb
             .has_dtz(self.key())
             .ok_or_else(|| io::Error::other(format!("missing table {}", self.name())))?;
+        if dtz || !matches!(self, Self::Triple(_)) {
+            self.check_deps(tb)?;
+        }
         if let Self::Quad(_) = self {
             // Compare all positions including the unknowns. The encoder
             // checks each decoded packet against the fresh solve.
@@ -227,6 +237,21 @@ where
 mod tests {
     use super::*;
     use shakmaty::Color::*;
+
+    #[test]
+    fn known_promotion_outcomes_stop_at_one_ply_but_keep_capture_dependencies() {
+        let m = Material::new([Pawn.of(White), Pawn.of(White), Pawn.of(Black)]);
+        let target = Target::Triple(m);
+        let mut order: Vec<_> = dependencies(m).into_iter().map(Target::Triple).collect();
+        let known = order.len();
+        assert_eq!(known, 8);
+        target.plan(&mut order);
+        assert_eq!(order.pop(), Some(target));
+        assert!(order[known..].iter().all(|d| matches!(d, Target::Pair(_))));
+        for name in ["KPvKP", "KPPvK", "KQvKP", "KQPvK"] {
+            assert!(order.iter().any(|t| t.name() == name), "{name}");
+        }
+    }
 
     #[test]
     fn promotion_and_capture_dependencies_are_unique_and_ordered() {

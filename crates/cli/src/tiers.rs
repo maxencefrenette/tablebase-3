@@ -1,5 +1,5 @@
-//! A material class and its distances move together. Earlier layers must
-//! include every capture and promotion dependency of their chosen classes.
+//! Each class defaults to one layer with its full dependency closure.
+//! A five-piece outcome can be useful before its distance stream.
 use crate::{Result, workspace_root};
 use serde::Deserialize;
 use std::{
@@ -28,6 +28,8 @@ pub fn path(dir: &Path, name: &str) -> Result<PathBuf> {
 struct Tier {
     pieces: Vec<usize>,
     classes: Vec<String>,
+    wdl: Vec<String>,
+    dtz: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -123,11 +125,68 @@ impl Plan {
         }
         Ok(allocation)
     }
+
+    // Only a WDL probe can skip quiet promotions. Winning distances also
+    // inspect the outcomes of promoted positions. Keep the original class
+    // plan as the earliest point where all those answers are available.
+    fn overrides(
+        &self,
+        allocation: &BTreeMap<usize, usize>,
+    ) -> Result<BTreeMap<(usize, bool), usize>> {
+        let mut changes = BTreeMap::new();
+        for (i, tier) in [&self.small, &self.medium, &self.large]
+            .into_iter()
+            .enumerate()
+        {
+            for (distance, list) in [(false, &tier.wdl), (true, &tier.dtz)] {
+                for name in list {
+                    let t = Target::from_pieces(&crate::positions::material(name)?)?;
+                    let key = t.key();
+                    if !matches!(t, Target::Triple(_)) {
+                        return Err(
+                            format!("only five-piece records can move separately: {name}").into(),
+                        );
+                    }
+                    let &full = allocation
+                        .get(&key)
+                        .ok_or_else(|| format!("{name} is missing from the input archive"))?;
+                    if distance {
+                        if i <= full {
+                            return Err(format!("place {name} DTZ after the class").into());
+                        }
+                    } else {
+                        if i >= full {
+                            return Err(format!("place {name} WDL before the class").into());
+                        }
+                        // Captures (including promotion captures) still need
+                        // their four-piece outcomes in this prefix.
+                        let mut deps = Vec::new();
+                        t.plan(&mut deps);
+                        for dep in deps {
+                            if matches!(dep, Target::Pair(_)) && allocation[&dep.key()] > i {
+                                return Err(format!(
+                                    "{name} WDL requires {} in {} or earlier",
+                                    dep.name(),
+                                    NAMES[i]
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    if changes.insert((key, distance), i).is_some() {
+                        return Err(format!("duplicate record override for {name}").into());
+                    }
+                }
+            }
+        }
+        Ok(changes)
+    }
 }
 
 fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
     let classes = classes(tb)?;
     let allocation = plan.allocation(&classes)?;
+    let mut overrides = plan.overrides(&allocation)?;
     // Use solver order, independent of the previous tier assignment. Moving
     // a class out and back must reproduce exactly the original layer hashes.
     let mut sections: [BTreeMap<_, _>; 3] = Default::default();
@@ -141,13 +200,20 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
                 Target::Quad(m) => (4, m.pawns(), m.key()),
             };
             let key = (order, r.kind == format::Kind::Distances);
-            if sections[allocation[&r.key]]
-                .insert(key, &data[r.whole])
-                .is_some()
-            {
+            let layer = match overrides.remove(&(r.key, key.1)) {
+                Some(_) if r.kind == format::Kind::Dense => {
+                    return Err("dense WDL and DTZ cannot be split".into());
+                }
+                Some(layer) => layer,
+                None => allocation[&r.key],
+            };
+            if sections[layer].insert(key, &data[r.whole]).is_some() {
                 return Err("duplicate material record".into());
             }
         }
+    }
+    if let Some(((key, _), _)) = overrides.first_key_value() {
+        return Err(format!("no separate DTZ record for {}", classes[key].name()).into());
     }
     let mut parent = None;
     let mut size = 0;
@@ -231,7 +297,9 @@ pub fn run(args: &[String], default: &Path, dir: &Path) -> Result<()> {
 Partition the active archive into nested layers without solving positions.
 Default plan: tiers.yaml. Each tier lists piece counts and optional classes.
 Named classes override piece counts. Set move_dependencies_forward to false
-to reject missing prerequisites in earlier tiers. The combined limit is 1 GB.";
+to reject missing prerequisites in earlier tiers. For five-piece classes,
+wdl lists outcomes to load earlier and dtz lists distances to load later.
+The combined limit is 1 GB.";
     let mut input = default;
     let mut output = dir;
     let mut plan = workspace_root().join("tiers.yaml");
@@ -284,6 +352,34 @@ mod tests {
         assert!(plan.allocation(&classes).is_err());
         plan.large.classes = vec!["KPPvKP".into()];
         assert!(plan.allocation(&classes).is_err());
+    }
+
+    #[test]
+    fn separate_records_keep_capture_dependencies_and_layer_order() -> Result<()> {
+        let mut targets = Vec::new();
+        target("KPPvKP").plan(&mut targets);
+        let classes = targets.into_iter().map(|t| (t.key(), t)).collect();
+        let mut plan: Plan = serde_yaml_ng::from_str(
+            "move_dependencies_forward: true
+small: {pieces: [3,4], wdl: [KPPvKP]}
+medium: {pieces: [5]}
+large: {pieces: [6], dtz: [KPPvKP]}",
+        )?;
+        let mut allocation = plan.allocation(&classes)?;
+        let changes = plan.overrides(&allocation)?;
+        let id = target("KPPvKP").key();
+        assert_eq!(changes[&(id, false)], 0);
+        assert_eq!(changes[&(id, true)], 2);
+        assert_eq!(allocation[&target("KQPvKP").key()], 1);
+        plan.small.wdl.push("KPvKPP".into());
+        assert!(plan.overrides(&allocation).is_err());
+        plan.small.wdl.pop();
+        plan.small.dtz.push("KPPvKP".into());
+        assert!(plan.overrides(&allocation).is_err());
+        plan.small.dtz.clear();
+        allocation.insert(target("KPPvK").key(), 1);
+        assert!(plan.overrides(&allocation).is_err());
+        Ok(())
     }
 
     #[test]
@@ -368,6 +464,34 @@ large: {pieces: [6], classes: [KPPPvK]}
             }
             assert_eq!(seen, fingerprints(&input)?);
             let large = stage.join("large.wdl");
+            // Split both direct rows and ordinary packets. The small
+            // tier must answer WDL even when promotion tables are absent.
+            let split = "move_dependencies_forward: true
+small: {pieces: [3,4], wdl: [KRPvKR, KPPvKP, KBPvKP]}
+medium: {pieces: [5]}
+large: {pieces: [6], dtz: [KRPvKR, KPPvKP, KBPvKP]}";
+            fs::write(&config, split)?;
+            pack(&large, &stage, &config)?;
+            for name in LAYERS {
+                let tb = Tablebase::load(stage.join(name))?;
+                let distance = name == "large.wdl";
+                if name == "small.wdl" {
+                    assert_eq!(tb.has_dtz(target("KQPvKP").key()), None);
+                }
+                for (material, fen, plies) in [
+                    ("KRPvKR", "8/6k1/8/3R3p/8/8/1K6/7r b - - 0 81", 23),
+                    ("KPPvKP", "8/3P4/5k2/p7/4P3/7K/8/8 w - - 0 95", 1),
+                    ("KBPvKP", "8/3P4/5k2/p7/6B1/7K/8/8 w - - 0 95", 1),
+                ] {
+                    let pos = fen
+                        .parse::<shakmaty::fen::Fen>()?
+                        .into_position(shakmaty::CastlingMode::Standard)?;
+                    assert_eq!(tb.has_dtz(target(material).key()), Some(distance));
+                    assert_eq!(tb.probe_wdl(&pos), Ok(tablebase_probe::Wdl::Win));
+                    assert_eq!(tb.probe_dtz(&pos), distance.then_some(plies));
+                }
+            }
+            assert_eq!(fingerprints(&large)?, seen);
             fs::write(&config, original.replace("KQPvKQ", "KRPvKR"))?;
             pack(&large, &stage, &config)?;
             assert_ne!(hashes(), expected);

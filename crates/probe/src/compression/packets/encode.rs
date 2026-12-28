@@ -205,8 +205,7 @@ fn changes(mask: u64, reference: u8, square: u8, mut emit: impl FnMut(u8, u8)) {
     }
 }
 
-// Merge consecutive rows while their required bits are compatible.
-// The two codecs fill the remaining holes differently.
+// Direct dictionary rows always take the longest compatible run.
 fn run(yes: &Plane, no: &Plane, i: usize) -> (usize, u64, u64) {
     let (mut ones, mut zeros) = (yes[i], no[i]);
     let mut end = i + 1;
@@ -218,6 +217,88 @@ fn run(yes: &Plane, no: &Plane, i: usize) -> (usize, u64, u64) {
     (end, ones, zeros)
 }
 
+// A row instruction and an optional repeat. Illegal positions let us
+// shift the boundary between adjacent runs to reduce the encoded size.
+#[derive(Clone, Copy)]
+struct Run {
+    start: usize,
+    bits: u32,
+    word: u64,
+    change: u64,
+    op: u8,
+    next: u8,
+}
+
+impl Run {
+    const EMPTY: Self = Self {
+        start: 0,
+        bits: u32::MAX,
+        word: 0,
+        change: 0,
+        op: 0,
+        next: row::START,
+    };
+
+    fn choose(rows: &[u64], context: u8, ones: u64, zeros: u64, prices: Option<&Prices>) -> Self {
+        let i = rows.len();
+        let mut best = Self::EMPTY;
+        let delta = |base: u64| (base ^ ones) & (ones | zeros);
+        let mut offer = |base: u64, code: u8, penalty: u32| {
+            let change = delta(base);
+            let op = code + row::XOR * u8::from(change != 0);
+            let op = if op == 0 { row::EMPTY } else { op };
+            let bits = if let Some(p) = prices {
+                let mut cost = p.get(row::instruction(context, i), op);
+                if cost >= best.bits {
+                    return;
+                }
+                if change != 0 {
+                    changes(change, code, i as u8, |m, v| cost += p.get(m, v));
+                }
+                cost
+            } else {
+                penalty + change_cost(change)
+            };
+            if bits < best.bits {
+                let word = base ^ change;
+                best = Self {
+                    start: i,
+                    bits,
+                    word,
+                    change,
+                    op,
+                    next: row::next(word, change != 0),
+                };
+            }
+        };
+        if i > 0 {
+            offer(rows[i - 1], 2, 0);
+        }
+        if i >= 8 {
+            offer(rows[i - 8], 9, 6);
+        }
+        offer(0, 0, 7);
+        offer(!0, 1, 7);
+        if ones != 0 && zeros != 0 && (i < 8 || delta(rows[i - 8]) != 0) {
+            for d in 2..=i {
+                offer(rows[i - d], d as u8 + 1, 11 + 2 * d.ilog2());
+            }
+        }
+        best
+    }
+
+    fn repeat(self, end: usize) -> (u8, u8) {
+        (
+            row::instruction(row::next(self.word, self.change != 0), self.start + 1),
+            if end == 64 {
+                0
+            } else {
+                row::RUN + (end - self.start - 2) as u8
+            },
+        )
+    }
+}
+
 impl Tokens {
     fn plane(&mut self, yes: &Plane, no: &Plane, prices: Option<&Prices>) -> u8 {
         if yes.iter().all(|&x| x == 0) {
@@ -226,74 +307,81 @@ impl Tokens {
         if no.iter().all(|&x| x == 0) {
             return FULL;
         }
+        // Keep only the cheapest known encoding of each prefix. This
+        // approximates the optimum because later references depend on the
+        // exact words used for the earlier rows.
+        // The pilot pass has no prices yet and takes the longest possible run.
+        let mut path = [Run::EMPTY; 65];
+        path[0].bits = 0;
         let mut rows = [0u64; 64];
-        let mut context = row::START;
-        let mut i = 0;
-        while i < 64 {
-            let (end, ones, zeros) = run(yes, no, i);
-            let delta = |base: u64| (base ^ ones) & (ones | zeros);
-            let mut best = u32::MAX;
-            let mut op = 0;
-            let mut change = 0;
-            let mut value = 0;
-            let mut try_row = |base: u64, code: u8, penalty: u32| {
-                let diff = delta(base);
-                let instruction = code + row::XOR * u8::from(diff != 0);
-                let instruction = if instruction == 0 {
-                    row::EMPTY
-                } else {
-                    instruction
-                };
-                let cost = if let Some(prices) = prices {
-                    let mut bits = prices.get(row::instruction(context, i), instruction);
-                    if bits >= best {
-                        return;
-                    }
-                    if diff != 0 {
-                        changes(diff, code, i as u8, |m, v| bits += prices.get(m, v));
-                    }
-                    bits
-                } else {
-                    penalty + change_cost(diff)
-                };
-                if cost < best {
-                    best = cost;
-                    op = instruction;
-                    change = diff;
-                    value = base ^ diff;
+        let mut previous = 0;
+        for i in 0..64 {
+            if path[i].bits == u32::MAX {
+                continue;
+            }
+            // Reuse the previous prefix whenever this one extends it.
+            let mut k = i;
+            while k != 0 && k != previous {
+                let node = path[k];
+                rows[node.start..k].fill(node.word);
+                k = node.start;
+            }
+            previous = i;
+            let (mut ones, mut zeros) = (0, 0);
+            // Reuse the same instruction while adding a row imposes no new bits.
+            let mut candidate = Run::EMPTY;
+            for j in i..64 {
+                if (ones & no[j]) | (zeros & yes[j]) != 0 {
+                    break;
                 }
-            };
-            if i > 0 {
-                try_row(rows[i - 1], 2, 0);
-            }
-            if i >= 8 {
-                try_row(rows[i - 8], 9, 6);
-            }
-            try_row(0, 0, 7);
-            try_row(!0, 1, 7);
-            if ones != 0 && zeros != 0 && (i < 8 || delta(rows[i - 8]) != 0) {
-                for d in 2..=i {
-                    try_row(rows[i - d], d as u8 + 1, 11 + 2 * d.ilog2());
+                let end = j + 1;
+                if (yes[j] & !ones) | (no[j] & !zeros) != 0 {
+                    candidate = Run::EMPTY;
+                }
+                ones |= yes[j];
+                zeros |= no[j];
+                if prices.is_none() && end < 64 && (ones & no[end]) | (zeros & yes[end]) == 0 {
+                    continue;
+                }
+                if candidate.bits == u32::MAX {
+                    candidate = Run::choose(&rows[..i], path[i].next, ones, zeros, prices);
+                }
+                let mut node = candidate;
+                node.bits += path[i].bits;
+                if end > i + 1 {
+                    if let Some(p) = prices {
+                        let (m, v) = node.repeat(end);
+                        node.bits += p.get(m, v);
+                    }
+                    node.next += row::AFTER_RUN;
+                }
+                if node.bits < path[end].bits {
+                    path[end] = node;
                 }
             }
-            self.emit(row::instruction(context, i), op);
-            if change != 0 {
-                changes(change, op - row::XOR, i as u8, |m, v| self.emit(m, v));
+        }
+        // Walk the selected boundaries backwards, then emit in wire order.
+        let mut ends = [0; 64];
+        let mut n = 0;
+        let mut end = 64;
+        while end > 0 {
+            ends[n] = end;
+            n += 1;
+            end = path[end].start;
+        }
+        for &end in ends[..n].iter().rev() {
+            let node = path[end];
+            let i = node.start;
+            self.emit(row::instruction(path[i].next, i), node.op);
+            if node.change != 0 {
+                changes(node.change, node.op - row::XOR, i as u8, |m, v| {
+                    self.emit(m, v)
+                });
             }
-            rows[i..end].fill(value);
-            context = row::next(value, change != 0);
             if end > i + 1 {
-                self.emit(
-                    row::instruction(context, i + 1),
-                    if end == 64 {
-                        0
-                    } else {
-                        row::RUN + (end - i - 2) as u8
-                    },
-                );
-                context += row::AFTER_RUN;
+                let (m, v) = node.repeat(end);
+                self.emit(m, v);
             }
-            i = end;
         }
         MIXED
     }
@@ -516,7 +604,8 @@ where
         let flags = TRANSPOSE | CAPTURES | LOSS_FIRST;
         direct(constraints(data, resets, mat, i, flags).0)
     }))?;
-    let mut out = format::record(mat.key(), Kind::Rows, &payload);
+    let compressed = zstd::bulk::compress(&payload, 19)?;
+    let mut out = format::record(mat.key(), Kind::ZstdRows, &compressed);
     distances(data, mat, budget, &mut out)?;
     Ok(out)
 }
@@ -789,6 +878,40 @@ mod tests {
         values[i] = 201;
         assert_eq!(by_king(&values, 0), [0; 64]);
         assert_eq!(by_king(&values, 1), [0; 64]);
+    }
+
+    #[test]
+    fn row_boundaries_preserve_all_required_bits() {
+        use crate::compression::packets::{Decoder, Models};
+        // The eight middle rows have no requirements. Repeating the
+        // previous word to the end of the gap is needlessly expensive.
+        let mut yes = [0; 64];
+        let mut no = [0; 64];
+        yes[..8].fill(1);
+        no[16..].fill(1);
+        let mut prices = Prices(vec![[32; 256]; WDL_MODELS]);
+        for row in &mut prices.0 {
+            row[(row::RUN + 14) as usize] = 512;
+        }
+        for p in [None, Some(&prices)] {
+            let mut tokens = Tokens::default();
+            assert_eq!(tokens.plane(&yes, &no, p), MIXED);
+            let mut freq = Histogram::new(WDL_MODELS);
+            freq.add(&tokens.0);
+            let mut header = Vec::new();
+            let mut buf = Vec::new();
+            freq.finish(&mut header).write(&tokens.0, &mut buf);
+            let models = Models::load(&header, WDL_MODELS).unwrap();
+            let mut decoder = Decoder::new(&buf, &models).unwrap();
+            let mut plane = [0; 64];
+            decoder.plane(&mut plane, 0, row::START, 64).unwrap();
+            assert!(decoder.done());
+            for i in 0..64 {
+                assert_eq!(plane[i] & yes[i], yes[i]);
+                assert_eq!(plane[i] & no[i], 0);
+            }
+            assert_eq!(plane[15] & 1, u64::from(p.is_none()));
+        }
     }
 
     #[test]

@@ -474,8 +474,8 @@ fn summarize(run: &Run, data: &[Opening], chart: Option<&Path>) -> Result<()> {
     );
     println!("Normalized linear AUC (0–1 GB): {}", estimates[3]);
     if let Some(path) = chart {
-        let [small, medium, large, area, ..] = estimates;
-        crate::charts::frontier(path, run.sizes, [small, medium, large, area], run.pairs)?;
+        let [small, medium, large, ..] = estimates;
+        crate::charts::frontier(path, run.sizes, [small, medium, large], run.pairs)?;
     }
     Ok(())
 }

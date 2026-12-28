@@ -54,7 +54,17 @@ pub(super) fn regenerate(target: Target, tb: &Tablebase) -> io::Result<usize> {
     let reference = match target {
         Target::Slider(_) => Reference::Sliders(Box::new(sliders::generate())),
         Target::Pair(m) => Reference::Codes(solve(m, tb, &[], false).0),
-        Target::Triple(m) => Reference::Codes(solve(m, tb, &[], false).0),
+        Target::Triple(m) => {
+            // The solve reads WDL after one promotion. An installed child
+            // already encodes quiet promotions, even without its own DTZ.
+            let known = dependencies(m)
+                .into_iter()
+                .map(Target::Triple)
+                .filter(|p| tb.has_dtz(p.key()).is_some())
+                .collect();
+            let complete = target.complete(tb, known)?;
+            Reference::Codes(solve(m, complete.as_ref().unwrap_or(tb), &[], false).0)
+        }
         Target::Quad(_) => unreachable!("partial tables use packet verification"),
     };
     let mut count = 0;

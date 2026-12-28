@@ -147,10 +147,14 @@ pub(crate) fn invalid() -> io::Error {
 }
 
 /// Header and packet boundaries for one material class. The on-disk
-/// directory stores lengths. Expand it to offsets once, when loading.
+/// directory stores 12-bit lengths. Accumulate them modulo 4096, keeping
+/// one full offset per block. A packet and the distance from its block
+/// start both fit in 12 bits, including across the wraparound.
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct Directory {
-    entries: Vec<u32>,
+    entries: Vec<u16>,
+    bases: Vec<u32>,
+    shift: u32,
     start: usize,
 }
 
@@ -165,19 +169,42 @@ impl Directory {
         }
         let mut header = zstd::bulk::decompress(&src[4..start], max_header + 2 * count)?;
         let n = header.len().checked_sub(2 * count).ok_or_else(invalid)?;
+        let directory = header[n..].as_chunks::<2>().0;
+        let max = directory
+            .iter()
+            .map(|&v| u16::from_le_bytes(v) >> 4)
+            .max()
+            .unwrap_or(0);
+        // There are at most block_size - 1 intervening packets. The
+        // last packet may end in the next block.
+        let shift = (4095 / max.max(1) + 1).ilog2();
+        let mut bases = Vec::with_capacity(count.div_ceil(1 << shift));
         let mut entries = Vec::with_capacity(count + 1);
         let mut offset = 0u32;
-        for &bytes in header[n..].as_chunks::<2>().0 {
-            let value = u32::from(u16::from_le_bytes(bytes));
-            entries.push(offset | (value & 15));
-            offset = offset.checked_add(value & !15).ok_or_else(invalid)?;
+        for (i, &bytes) in directory.iter().enumerate() {
+            if i.is_multiple_of(1 << shift) {
+                bases.push(offset);
+            }
+            let value = u16::from_le_bytes(bytes);
+            entries.push(offset as u16 | (value & 15));
+            offset = offset
+                .checked_add(u32::from(value & !15))
+                .ok_or_else(invalid)?;
         }
         if start + (offset >> 4) as usize != end {
             return Err(invalid());
         }
-        entries.push(offset);
+        entries.push(offset as u16);
         header.truncate(n);
-        Ok((Self { entries, start }, header))
+        Ok((
+            Self {
+                entries,
+                bases,
+                shift,
+                start,
+            },
+            header,
+        ))
     }
 
     /// The tag and whether this packet has a nonempty stream.
@@ -189,12 +216,13 @@ impl Directory {
 
     #[inline]
     pub fn packet<'a>(&self, data: &'a [u8], i: usize) -> (u8, &'a [u8]) {
+        let base = self.bases[i >> self.shift];
         let a = self.entries[i];
         let b = self.entries[i + 1];
-        (
-            a as u8 & 15,
-            &data[self.start + (a >> 4) as usize..self.start + (b >> 4) as usize],
-        )
+        let offset = base + u32::from((a & !15).wrapping_sub(base as u16));
+        let start = self.start + (offset >> 4) as usize;
+        let len = ((b & !15).wrapping_sub(a & !15) >> 4) as usize;
+        (a as u8 & 15, &data[start..start + len])
     }
 }
 
@@ -215,3 +243,39 @@ pub fn tiles(tag: u8) -> usize {
     if tag < SPLIT { 0 } else { 1 << (PACKED - tag) }
 }
 pub const KEYS: usize = 6 * 6 * 6 * 4 * 4 * 4 * 4;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_preserves_tags_and_offsets_across_wraps() {
+        for max in [0u16, 1, 127, 1023, 2048, 4095] {
+            let lengths: Vec<_> = (0..9001 / (max / 4 + 1) + 20)
+                .map(|i| if i % 7 == 6 { 0 } else { max })
+                .collect();
+            let entries: Vec<u8> = lengths
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &len)| (len << 4 | i as u16 & 15).to_le_bytes())
+                .collect();
+            let header = zstd::bulk::compress(&entries, 1).unwrap();
+            let mut data = (header.len() as u32).to_le_bytes().to_vec();
+            data.extend(header);
+            let mut offset = data.len();
+            for (i, &len) in lengths.iter().enumerate() {
+                data.resize(data.len() + usize::from(len), i as u8);
+            }
+
+            let (dir, extra) = Directory::load(&data, lengths.len(), 0).unwrap();
+            assert!(extra.is_empty());
+            for (i, (tag, present)) in dir.tags(0, lengths.len()).enumerate() {
+                let end = offset + usize::from(lengths[i]);
+                assert_eq!((tag, present), (i as u8 & 15, end != offset));
+                assert_eq!(dir.packet(&data, i), (tag, &data[offset..end]));
+                offset = end;
+            }
+            assert_eq!(offset, data.len());
+        }
+    }
+}

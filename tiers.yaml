@@ -3,14 +3,69 @@ move_dependencies_forward: true
 small:
   pieces: [3, 4]
   classes:
-    - KRPvKR
-    - KPPPvK
     - KNPvKN
-    - KQPvKN
+    - KPPPvK
     - KQPvKB
+    - KQPvKN
+    - KRPvKR
+  wdl:
+    - KBPvKB
+    - KBPvKP
+    - KNPvKP
+    - KPPvKB
+    - KPPvKN
+    - KPPvKP
+    - KPPvKQ
+    - KPPvKR
+    - KQPvKP
+    - KQPvKQ
+    - KQPvKR
+    - KRPvKP
 
 medium:
   pieces: [5]
+  classes:
+    - KBPvKBP
+    - KBPvKNP
+    - KNPvKNP
+    - KQPPvKB
+    - KQPvKBP
+    - KQPvKNP
+    - KQPvKRP
+    - KRPPvKB
+    - KRPPvKN
+    - KRPPvKR
+  dtz:
+    - KBNvKN
+    - KNNvKN
+    - KRPvKR
+    - KRRvKR
 
 large:
   pieces: [6]
+  dtz:
+    - KBBvKP
+    - KBBvKQ
+    - KBNvKQ
+    - KBPvKB
+    - KBPvKN
+    - KBPvKP
+    - KBPvKR
+    - KNNvKQ
+    - KNPvKB
+    - KNPvKN
+    - KNPvKP
+    - KNPvKR
+    - KPPvKB
+    - KPPvKN
+    - KPPvKQ
+    - KPPvKR
+    - KQBvKQ
+    - KQNvKQ
+    - KQQvKQ
+    - KQRvKQ
+    - KQRvKR
+    - KRBvKQ
+    - KRNvKQ
+    - KRPvKB
+    - KRPvKP

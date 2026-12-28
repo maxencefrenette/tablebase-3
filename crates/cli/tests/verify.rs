@@ -84,6 +84,8 @@ fn by_moves(tb: &Tablebase, pos: &Chess, lookup: impl Fn(&Chess) -> i8) -> i8 {
                 match lookup(&child) {
                     ABSENT => panic!("missing successor {child:?}"),
                     MATE => 1,
+                    // Spending a ply before a 100-ply reset draws.
+                    100 | -100 => 0,
                     d => -d - d.signum(),
                 }
             }
@@ -160,8 +162,30 @@ fn verify_four(tb: &Tablebase, mat: Material<2>) -> u64 {
     count
 }
 
+// KRPvKBP stores distances only for the bishop side to move. With
+// blocked pawns, every quiet reply returns to the same pawn placement
+// and bishop color. A capture always reaches a complete five-piece WDL.
+fn verify_blocked_pawns(tb: &Tablebase) {
+    use Square::*;
+    for (pawn, blocker, rook, bishop) in [(A3, A4, H1, G8), (A4, A5, A8, B8), (C4, C5, H2, H4)] {
+        let mut setup = Setup::empty();
+        setup.board.set_piece_at(pawn, Pawn.of(White));
+        setup.board.set_piece_at(blocker, Pawn.of(Black));
+        setup.board.set_piece_at(rook, Rook.of(White));
+        setup.board.set_piece_at(bishop, Bishop.of(Black));
+        with_kings(setup, |pos| {
+            if pos.turn() == Black {
+                let expected = by_moves(tb, &pos, |child| {
+                    by_moves(tb, child, |reply| distance(tb, reply))
+                });
+                assert_eq!(distance(tb, &pos), expected, "{pos:?}");
+            }
+        });
+    }
+}
+
 #[test]
-#[ignore = "checks all four-piece positions in the active archive, run in release mode"]
+#[ignore = "checks small tables and installed blocked-pawn distances, run in release mode"]
 fn verify_native_tables() {
     let start = Instant::now();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tablebase");
@@ -173,6 +197,9 @@ fn verify_native_tables() {
     .unwrap();
     verify_small(&tb);
     verify_ep(&tb);
+    if tb.max_pieces() == 6 {
+        verify_blocked_pawns(&tb);
+    }
     let mut total = 0;
     for mat in Material::<2>::classes() {
         let n = verify_four(&tb, mat);
@@ -276,11 +303,7 @@ fn verify_five() {
             let wdl = tb.probe_wdl(&pos).unwrap();
             let d = tb.probe_dtz(&pos);
             if has_dtz {
-                let expected = by_moves(&tb, &pos, |child| match distance(&tb, child) {
-                    // One more reversible move would exceed the 50-move limit.
-                    100 | -100 => 0,
-                    ply => ply,
-                });
+                let expected = by_moves(&tb, &pos, |child| distance(&tb, child));
                 assert_eq!(distance(&tb, &pos), expected, "{pos:?}");
             } else {
                 // All classes hitting the 100-ply horizon store distances.

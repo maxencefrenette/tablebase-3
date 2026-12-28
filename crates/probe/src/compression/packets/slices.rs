@@ -65,7 +65,7 @@ fn word(bytes: &[u8], i: usize) -> Option<usize> {
 // of each decoded mask so another row can resume from the rANS state.
 // The cache belongs to one immutable archive. Its key identifies the
 // complete material, pawn placement, piece pair and side to move.
-const SLOTS: usize = 2048;
+const SLOTS: usize = 1024;
 #[derive(Default)]
 pub(crate) struct Cache {
     wdl: std::sync::Mutex<Vec<Decoded>>,

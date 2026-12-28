@@ -1,6 +1,6 @@
 //! The axis uses the same decimal byte budget as AUC.
 
-use crate::{Result, benchmark::frontier::Estimate, tiers::NAMES};
+use crate::{Result, benchmark::frontier::Estimate};
 use std::{fmt::Write, fs, path::Path};
 use tablebase_probe::format::LIMIT;
 
@@ -13,29 +13,30 @@ fn ticks(points: &[Estimate]) -> (i32, i32, f64) {
         lo = lo.min(a).min(p.value);
         hi = hi.max(b).max(p.value);
     }
-    let target = ((hi - lo) / 5.).max(0.1);
+    // Include raw Stockfish at zero. Leave room below it only when an
+    // estimate or interval reaches there, or the plot would have no span.
+    if lo == hi {
+        return (-1, 1, 1.);
+    }
+    let target = ((hi - lo) / 6.).max(0.1);
     let unit = 10_f64.powf(target.log10().floor());
     let step = [1., 2., 5., 10.]
         .into_iter()
         .map(|n| n * unit)
         .find(|&v| v >= target)
         .unwrap();
-    (
-        (lo / step).floor().min(-1.) as i32,
-        (hi / step).ceil().max(1.) as i32,
-        step,
-    )
+    ((lo / step).floor() as i32, (hi / step).ceil() as i32, step)
 }
 
-pub fn render(path: &Path, sizes: [u64; 3], estimates: [Estimate; 4], pairs: usize) -> Result<()> {
-    let (low, high, step) = ticks(&estimates[..3]);
+pub fn render(path: &Path, sizes: [u64; 3], estimates: [Estimate; 3], pairs: usize) -> Result<()> {
+    let (low, high, step) = ticks(&estimates);
     let x = |bytes: u64| 72. + 824. * bytes as f64 / LIMIT as f64;
     let y = |elo: f64| 76. + 238. * (f64::from(high) - elo / step) / f64::from(high - low);
     let zero = y(0.);
     let mut s = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="940" height="450" viewBox="0 0 940 450" role="img">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="940" height="384" viewBox="0 0 940 384" role="img">
 <title>Estimated endgame Elo gain over raw Stockfish by storage · {pairs} color-reversed opening pairs per tier</title>
-<rect width="940" height="450" fill="white"/>
+<rect width="940" height="384" fill="white"/>
 <g font-family="system-ui, sans-serif" font-size="14" fill="#171717">
 <text x="24" y="34" font-size="25" font-family="Georgia, serif">Endgame Elo gain over raw Stockfish</text>
 <text x="896" y="33" text-anchor="end">{pairs} pairs per tier · 95% bootstrap intervals</text>
@@ -67,32 +68,16 @@ pub fn render(path: &Path, sizes: [u64; 3], estimates: [Estimate; 4], pairs: usi
 <circle cx="72" cy="{zero:.2}" r="4" fill="{BLUE}"/>"##
     )
     .unwrap();
-    for (i, p) in estimates.iter().enumerate() {
-        let center = 119 + 234 * i;
-        let label = if i < 3 {
-            let at = x(sizes[i]);
-            if let Some([lo, hi]) = p.ci {
-                let (a, b) = (y(lo), y(hi));
-                writeln!(s,r##"<path d="M{at:.2} {a:.2}V{b:.2}m-8 0h16 M{at:.2} {a:.2}m-8 0h16" fill="none" stroke="{BLUE}" stroke-width="1.6"/>"##).unwrap();
-            }
-            writeln!(
-                s,
-                r##"<circle cx="{at:.2}" cy="{:.2}" r="7" fill="{BLUE}" stroke="white"/>"##,
-                y(p.value)
-            )
-            .unwrap();
-            format!("{} · {:.1} MB", NAMES[i], sizes[i] as f64 / 1e6)
-        } else {
-            "Normalized AUC".to_owned()
-        };
-        let interval = p.ci.map_or("CI unavailable".into(), |[lo, hi]| {
-            format!("[{lo:+.1}, {hi:+.1}]")
-        });
+    for (bytes, p) in sizes.into_iter().zip(estimates) {
+        let at = x(bytes);
+        if let Some([lo, hi]) = p.ci {
+            let (a, b) = (y(lo), y(hi));
+            writeln!(s,r##"<path d="M{at:.2} {a:.2}V{b:.2}m-8 0h16 M{at:.2} {a:.2}m-8 0h16" fill="none" stroke="{BLUE}" stroke-width="1.6"/>"##).unwrap();
+        }
         writeln!(
             s,
-            r#"<g text-anchor="middle"><text x="{center}" y="400" font-weight="600">{label}</text>
-<text x="{center}" y="425">{:+.2} Elo  {interval}</text></g>"#,
-            p.value
+            r##"<circle cx="{at:.2}" cy="{:.2}" r="7" fill="{BLUE}" stroke="white"/>"##,
+            y(p.value)
         )
         .unwrap();
     }
@@ -102,4 +87,22 @@ pub fn render(path: &Path, sizes: [u64; 3], estimates: [Estimate; 4], pairs: usi
     }
     fs::write(path, s)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_includes_zero_and_both_ends_of_each_interval() {
+        let bounds = |value, ci| {
+            let (lo, hi, step) = ticks(&[Estimate { value, ci }]);
+            (f64::from(lo) * step, f64::from(hi) * step)
+        };
+        assert_eq!(bounds(23., Some([19., 27.])), (0., 30.));
+        assert_eq!(bounds(-23., Some([-27., -19.])), (-30., 0.));
+        assert_eq!(bounds(2., Some([-3., 7.])), (-4., 8.));
+        let (lo, hi) = bounds(0., None);
+        assert!(lo < 0. && hi > 0.);
+    }
 }

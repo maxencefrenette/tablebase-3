@@ -265,7 +265,7 @@ pub(crate) struct Cache {
     slots: Vec<(usize, Masks)>,
 }
 
-const SLOTS: usize = 8192;
+const SLOTS: usize = 4096;
 
 impl Cache {
     pub fn new() -> Self {

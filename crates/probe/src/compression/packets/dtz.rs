@@ -438,7 +438,7 @@ mod tests {
             }
             rows
         });
-        for (name, keys) in [("KRPvKR", KEYS), ("KRPvKQ", LOCAL_KEYS)] {
+        for (name, keys) in [("KQPvKQ", KEYS), ("KRPvKR", LOCAL_KEYS)] {
             let mat = Material::<3>::classes()
                 .into_iter()
                 .find(|m| m.name() == name)

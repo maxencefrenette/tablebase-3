@@ -51,8 +51,10 @@ impl Encoding {
             Self::Dense
         } else if matches!(
             mat.name().as_str(),
-            "KRPvKR" | "KQPvKQ" | "KQRvKR" | "KRRvKR"
+            "KPPvKP" | "KPPvKR" | "KRPvKP" | "KRPvKR" | "KRRvKR"
         ) {
+            // Direct rows cost more space. Reserve them for common pawn
+            // and rook endings where the lookup avoids repeated decoding.
             Self::Rows
         } else {
             Self::Packets(Policy::for_material(mat))
@@ -91,13 +93,16 @@ impl Policy {
     }
 }
 
-// Extra distance contexts pay off for large, asymmetric tables. The
-// frequent rook and queen exchanges keep the smaller, faster decoder.
+// Predict from the winning king first and distinguish adjacent squares.
+// This pays for the larger model especially when either side can push a
+// pawn. Keep the smaller model for sparse losses and queen exchanges.
 pub(super) fn local_distances<const N: usize>(mat: Material<N>) -> bool {
-    matches!(
-        mat.name().as_str(),
-        "KRPvKQ" | "KBBvKQ" | "KBNvKQ" | "KNNvKQ" | "KRBvKQ" | "KRNvKQ" | "KRBvKB" | "KRBvKN"
-    )
+    const LOCAL: &[&str] = &[
+        "KBBvKN", "KBBvKP", "KBBvKQ", "KBNvKQ", "KBPvKB", "KBPvKN", "KBPvKP", "KNNvKP", "KNNvKQ",
+        "KNPvKB", "KNPvKP", "KNPvKR", "KPPvKQ", "KPPvKR", "KQPvKP", "KQRvKR", "KRBvKB", "KRBvKN",
+        "KRBvKQ", "KRNvKQ", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
+    ];
+    LOCAL.contains(&mat.name().as_str())
 }
 
 // The costly case is a long sequence of non-zeroing replies on
@@ -135,17 +140,13 @@ mod tests {
                 .count(),
             DTZ.len()
         );
-        let direct: Vec<_> = classes
+        let mut direct: Vec<_> = classes
             .iter()
             .filter(|&&m| matches!(Encoding::select(m), Encoding::Rows))
             .map(|m| m.name())
             .collect();
-        assert_eq!(direct.len(), 4);
-        assert!(
-            direct
-                .iter()
-                .all(|m| matches!(m.as_str(), "KRPvKR" | "KQPvKQ" | "KQRvKR" | "KRRvKR"))
-        );
+        direct.sort_unstable();
+        assert_eq!(direct, ["KPPvKP", "KPPvKR", "KRPvKP", "KRPvKR", "KRRvKR"]);
         assert_eq!(policy("KQQQvK").sides, 1);
         assert!(policy("KPPvKB").pawn_rule);
         assert!(!policy("KRPvKR").king_rule);
