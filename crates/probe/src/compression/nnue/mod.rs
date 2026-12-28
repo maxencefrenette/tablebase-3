@@ -1,4 +1,4 @@
-//! Exact KQPvKQ WDL. The network orders the three outcomes. Only positions
+//! Exact neural WDL. The network orders the three outcomes. Only positions
 //! where the first choice is wrong need an entry in the correction stream.
 //!
 //! Wire order: quantized network, one calibration byte per 4096 king pairs,
@@ -173,8 +173,14 @@ impl Table {
         }
         Some(0)
     }
-    pub fn lookup(&self, data: &[u8], i: usize, extra: [usize; 3]) -> Option<Wdl> {
-        let scores = self.network.scores(data, i, extra);
+    pub fn lookup<const N: usize>(
+        &self,
+        data: &[u8],
+        mat: crate::material::Material<N>,
+        i: usize,
+        extra: [usize; N],
+    ) -> Option<Wdl> {
+        let scores = self.network.scores(data, mat, i, extra);
         let a = best(scores);
         let rank = self.rank(data, i)?;
         let result = if rank == 0 {
@@ -185,3 +191,6 @@ impl Table {
         Some([Wdl::Draw, Wdl::Win, Wdl::Loss][result])
     }
 }
+
+#[cfg(feature = "training")]
+pub mod train;

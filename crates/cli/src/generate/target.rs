@@ -14,11 +14,12 @@ pub enum Target {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum Codec {
+pub enum Codec<'a> {
     #[default]
     Auto,
     Dense,
     Packets,
+    Model(&'a Path),
 }
 
 impl Target {
@@ -91,7 +92,7 @@ impl Target {
         order.push(self)
     }
 
-    fn build(self, tb: &Tablebase, codec: Codec) -> io::Result<Vec<u8>> {
+    fn build(self, tb: &Tablebase, codec: Codec<'_>) -> io::Result<Vec<u8>> {
         eprintln!("Solving {}", self.name());
         match self {
             Self::Slider(_) => {
@@ -136,7 +137,13 @@ impl Target {
         Ok(extra)
     }
 
-    pub fn generate(self, base: &Path, out: &Path, codec: Codec, budget: u64) -> io::Result<()> {
+    pub fn generate(
+        self,
+        base: &Path,
+        out: &Path,
+        codec: Codec<'_>,
+        budget: u64,
+    ) -> io::Result<()> {
         let tb = if base.try_exists()? {
             Tablebase::load(base)?
         } else {
@@ -165,6 +172,18 @@ impl Target {
             }
         }
         Ok(())
+    }
+
+    /// Canonical solver bytes, including holes. Avoid decoding a compressed
+    /// table back to labels, since some codecs synthesize outcomes at lookup.
+    #[cfg(feature = "training")]
+    pub fn training_labels(self, tb: &Tablebase) -> io::Result<Vec<u8>> {
+        self.check_deps(tb)?;
+        Ok(match self {
+            Self::Pair(m) => solve(m, tb, &[], false).0,
+            Self::Triple(m) => solve(m, tb, &[], false).0,
+            _ => return Err(io::Error::other("expected a four- or five-piece class")),
+        })
     }
 
     pub fn verify(self, tb: &Tablebase) -> io::Result<()> {
@@ -219,17 +238,21 @@ impl Target {
     }
 }
 
-fn encode<const N: usize>(mat: Material<N>, tb: &Tablebase, codec: Codec) -> io::Result<Vec<u8>>
+fn encode<const N: usize>(mat: Material<N>, tb: &Tablebase, codec: Codec<'_>) -> io::Result<Vec<u8>>
 where
     Material<N>: Indexed<N>,
 {
     let encoder = match codec {
         Codec::Auto => Encoding::select(mat),
+        Codec::Model(_) => Encoding::Nnue,
         Codec::Dense => Encoding::Dense,
         Codec::Packets => Encoding::Packets(Policy::for_material(mat)),
     };
     let (data, resets) = solve(mat, tb, &[], encoder.pawn_rule());
     check(&data, mat, tb, &[]);
+    if let Codec::Model(path) = codec {
+        return Encoding::encode_nnue(mat, &data, Some(&std::fs::read(path)?));
+    }
     encoder.encode(mat, &data, &resets)
 }
 

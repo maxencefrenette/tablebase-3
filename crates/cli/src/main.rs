@@ -5,6 +5,8 @@ mod inspect;
 mod positions;
 mod speed;
 mod tiers;
+#[cfg(feature = "training")]
+mod train;
 
 use shakmaty::{CastlingMode, Chess, fen::Fen};
 use std::{env, error::Error, fs, path::Path};
@@ -69,7 +71,7 @@ fn publish(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Res
 }
 
 const TARGET_HELP: &str =
-    "usage: tablebase-3 generate --table NAME [--tables FILE] [--compression dense|packets]
+    "usage: tablebase-3 generate --table NAME [--tables FILE] [--compression dense|packets | --model FILE]
        tablebase-3 verify --table NAME [--tables FILE]
 Rebuild one stored class and missing dependencies, or compare every canonical
 legal position. Full tables with DTZ use Bellman checks. WDL-only and partial
@@ -92,6 +94,7 @@ fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
         match flag.as_str() {
             "--table" if name.is_none() => name = Some(value),
             "--tables" if file.is_none() => file = Some(Path::new(value)),
+            "--model" if !verify && codec == Codec::Auto => codec = Codec::Model(Path::new(value)),
             "--compression" if !verify && codec == Codec::Auto => {
                 codec = match value.as_str() {
                     "dense" => Codec::Dense,
@@ -258,6 +261,7 @@ fn main() -> Result<()> {
   benchmark          Measure Elo in paired Stockfish games
   benchmark-frontier Measure all tiers and the normalized linear Elo AUC
   benchmark-speed    Time Stockfish traces or random probes
+  train-nnue         Train a WDL network with mise run train-nnue
 
 Use --tier small|medium|large instead of --tables FILE for read commands.
 The default is the largest installed tier. Run benchmark --help for match options.";
@@ -290,6 +294,12 @@ The default is the largest installed tier. Run benchmark --help for match option
         args[i + 1] = path.to_str().ok_or("non-UTF8 table path")?.to_owned();
     }
     match args.as_slice() {
+        #[cfg(feature = "training")]
+        [cmd, rest @ ..] if cmd == "train-nnue" => train::run(rest, &file),
+        #[cfg(not(feature = "training"))]
+        [cmd, ..] if cmd == "train-nnue" => {
+            Err("run mise run train-nnue --table NAME or build with --features training".into())
+        }
         [cmd, rest @ ..] if cmd == "prepare-book" => book::run(rest),
         [cmd, flag, rest @ ..] if cmd == "generate" && flag == "--tiers" => {
             tiers::run(rest, &file, &dir)

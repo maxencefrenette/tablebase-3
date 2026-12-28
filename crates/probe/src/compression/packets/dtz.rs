@@ -284,8 +284,11 @@ where
         }
         let occ = pieces | wk;
         let mut targets = Bitboard(*row) & !(occ | attacks::king_attacks(wk));
-        let mut first = None;
-        for (sq, piece) in extra.into_iter().zip(mat.0) {
+        // Neural tables can also have three white extras. Exclude every
+        // impossible double check and positions with three checkers.
+        let mut previous = [None; N];
+        let mut double = Bitboard::EMPTY;
+        for (j, (sq, piece)) in extra.into_iter().zip(mat.0).enumerate() {
             if !black && piece.color == Black {
                 continue;
             }
@@ -298,16 +301,17 @@ where
                 }
             } else {
                 let step = matches!(piece.role, Role::Pawn | Role::Knight);
-                if let Some((from, other, both_steps)) = first {
+                targets &= !(double & attacks);
+                for &(from, other, both_steps) in previous[..j].iter().flatten() {
                     let checks = attacks & other;
+                    double |= checks;
                     targets &= if step && both_steps {
                         !checks
                     } else {
                         !(checks & attacks::ray(sq, from))
                     };
-                } else {
-                    first = Some((sq, attacks, step));
                 }
+                previous[j] = Some((sq, attacks, step));
             }
         }
         if plane.symmetries != 0 {
@@ -642,6 +646,8 @@ mod tests {
         // and sliding checks that the defending king can interpose against.
         for pieces in [
             [Knight.of(White), Knight.of(White), Rook.of(Black)],
+            [Knight.of(White), Rook.of(White), Knight.of(White)],
+            [Queen.of(White); 3],
             [Pawn.of(White), Pawn.of(Black), Rook.of(White)],
             [Queen.of(White), Bishop.of(White), Queen.of(Black)],
         ] {

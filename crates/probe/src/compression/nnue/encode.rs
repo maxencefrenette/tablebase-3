@@ -34,7 +34,7 @@ fn write_list(out: &mut Vec<u8>, symbols: &[u8], book: &Book) {
     }
 }
 
-fn lists(errors: &[(usize, usize)], order: usize) -> [Vec<u8>; 4] {
+pub(super) fn lists(errors: &[(usize, usize)], order: usize) -> [Vec<u8>; 4] {
     let mut sorted: Vec<_> = errors
         .iter()
         .map(|&(i, r)| (position(i, order), r))
@@ -59,10 +59,10 @@ fn lists(errors: &[(usize, usize)], order: usize) -> [Vec<u8>; 4] {
     result
 }
 
-fn write_page(out: &mut Vec<u8>, books: &[Book], errors: &[(usize, usize)]) -> io::Result<u32> {
-    if errors.is_empty() {
-        return Ok(0);
-    }
+pub(super) fn choose(
+    books: &[&[u8]; BOOKS],
+    errors: &[(usize, usize)],
+) -> Option<(usize, usize, [usize; 4])> {
     let mut cheapest = usize::MAX;
     let mut choice = None;
     for order in 0..4 {
@@ -70,7 +70,7 @@ fn write_page(out: &mut Vec<u8>, books: &[Book], errors: &[(usize, usize)]) -> i
         for (id, book) in books.iter().enumerate() {
             let lengths = groups.each_ref().map(|g| {
                 g.iter()
-                    .map(|&x| book.widths[x as usize] as usize)
+                    .map(|&x| book[x as usize] as usize)
                     .sum::<usize>()
                     .div_ceil(8)
             });
@@ -81,7 +81,21 @@ fn write_page(out: &mut Vec<u8>, books: &[Book], errors: &[(usize, usize)]) -> i
             }
         }
     }
-    let (order, id, lengths) = choice.ok_or_else(invalid)?;
+    choice
+}
+
+fn write_page(
+    out: &mut Vec<u8>,
+    books: &[Book; BOOKS],
+    errors: &[(usize, usize)],
+) -> io::Result<u32> {
+    if errors.is_empty() {
+        return Ok(0);
+    }
+    let widths = books.each_ref().map(|b| b.widths);
+    let choice = choose(&widths, errors);
+    let (order, id, lengths) =
+        choice.ok_or_else(|| io::Error::other("NNUE corrections exceed the page capacity"))?;
     out.extend(lengths[..3].iter().map(|&n| n as u8));
     for symbols in lists(errors, order) {
         write_list(out, &symbols, &books[id]);
@@ -92,20 +106,25 @@ fn write_page(out: &mut Vec<u8>, books: &[Book], errors: &[(usize, usize)]) -> i
 pub(in crate::compression) fn encode<const N: usize>(
     mat: Material<N>,
     data: &[u8],
+    custom: Option<&[u8]>,
 ) -> io::Result<Vec<u8>>
 where
     Material<N>: Indexed<N>,
 {
     let layout = mat.layout();
     let pages = layout.len() / PAGE;
-    if mat.name() != "KQPvKQ"
-        || data.len() != layout.len()
-        || MODEL.len() != WEIGHTS + pages + LENGTHS
-    {
-        return Err(invalid());
+    let model = match custom {
+        Some(bytes) => bytes,
+        None if mat.name() == "KQPvKQ" => MODEL,
+        None => return Err(invalid()),
+    };
+    if data.len() != layout.len() || model.len() != WEIGHTS + pages + LENGTHS {
+        return Err(io::Error::other(
+            "NNUE model or labels have the wrong length for this material",
+        ));
     }
-    let net = Network::load(MODEL)?;
-    let books = MODEL[WEIGHTS + pages..]
+    let net = Network::load(model)?;
+    let books: [Book; BOOKS] = model[WEIGHTS + pages..]
         .as_chunks::<256>()
         .0
         .iter()
@@ -115,21 +134,23 @@ where
                 words: codes(widths)?,
             })
         })
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut out = MODEL.to_vec();
+        .collect::<io::Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| invalid())?;
+    let mut out = model.to_vec();
     let stream = out.len() + 4 * (pages + 1);
     out.resize(stream, 0);
     let mut errors = Vec::new();
     for (page, cells) in data.as_chunks::<PAGE>().0.iter().enumerate() {
         let extra = layout.planes[page / 2].extra;
-        let squares = std::array::from_fn(|k| extra[k].to_usize());
+        let squares = extra.map(|s| s.to_usize());
         errors.clear();
         for (j, &v) in cells.iter().enumerate() {
             if v == ILLEGAL {
                 continue;
             }
             let truth = if v == 0 { 0 } else { 1 + usize::from(v % 2) };
-            let s = net.scores(MODEL, page * PAGE + j, squares);
+            let s = net.scores(model, mat, page * PAGE + j, squares);
             let a = best(s);
             if truth != a {
                 errors.push((j, if alternate(s, a, 1) == truth { 1 } else { 2 }));
@@ -138,9 +159,11 @@ where
         let start = out.len() - stream;
         let flags = write_page(&mut out, &books, &errors)?;
         if out.len() - stream > MASK {
-            return Err(invalid());
+            return Err(io::Error::other(
+                "NNUE corrections exceed the 32 MiB stream limit",
+            ));
         }
-        let slot = MODEL.len() + 4 * page;
+        let slot = model.len() + 4 * page;
         out[slot..slot + 4].copy_from_slice(&(flags | start as u32).to_le_bytes());
     }
     let size = (out.len() - stream) as u32;
@@ -156,16 +179,16 @@ mod tests {
     #[test]
     fn integer_logits_match_training_reference() {
         let network = Network::load(MODEL).unwrap();
-        let extra = [35, 20, 55];
-        assert_eq!(network.scores(MODEL, 123, extra), [4329, 679, -6751]);
-        assert_eq!(
-            network.scores(MODEL, PAGE + 123, extra),
-            [8236, -6671, -3291]
-        );
         let mat = Material::<3>::classes()
             .into_iter()
             .find(|m| m.name() == "KQPvKQ")
             .unwrap();
+        let extra = [35, 20, 55];
+        assert_eq!(network.scores(MODEL, mat, 123, extra), [4329, 679, -6751]);
+        assert_eq!(
+            network.scores(MODEL, mat, PAGE + 123, extra),
+            [8236, -6671, -3291]
+        );
         assert!(matches!(
             crate::compression::Encoding::select(mat),
             crate::compression::Encoding::Nnue
@@ -178,7 +201,7 @@ mod tests {
         let mut data = MODEL[..WEIGHTS + 2].to_vec();
         let widths = &MODEL[MODEL.len() - LENGTHS..];
         data.extend_from_slice(widths);
-        let books: Vec<_> = widths
+        let books: [Book; BOOKS] = widths
             .as_chunks::<256>()
             .0
             .iter()
@@ -186,7 +209,10 @@ mod tests {
                 widths: lengths,
                 words: codes(lengths).unwrap(),
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .try_into()
+            .ok()
+            .unwrap();
         let directory = data.len();
         data.extend([0; 12]);
         let errors = [

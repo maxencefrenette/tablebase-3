@@ -530,9 +530,6 @@ where
                 geometry,
                 wdl: range,
                 outcomes: if kind == Nnue {
-                    if mat.name() != "KQPvKQ" {
-                        return Err(invalid());
-                    }
                     Masks::Neural(nnue::Table::load(data, mat.layout().len() / packet::SIDE)?)
                 } else if matches!(kind, Rows | ZstdRows) {
                     let load = if kind == ZstdRows {
@@ -567,7 +564,7 @@ impl Packets {
         let outcomes = match &self.outcomes {
             Masks::Neural(net) => {
                 let extra = mat.layout().planes[i / index::PLANE].extra;
-                return net.lookup(data, i, std::array::from_fn(|k| extra[k].to_usize()));
+                return net.lookup(data, mat, i, extra.map(|s| s.to_usize()));
             }
             Masks::Packed(p) => p,
             Masks::Rows(rows) => {
@@ -612,12 +609,12 @@ impl Packets {
                 match &self.outcomes {
                     Masks::Neural(net) => {
                         let extra = mat.layout().planes[packet / 2].extra;
-                        let squares = std::array::from_fn(|k| extra[k].to_usize());
+                        let squares = extra.map(|s| s.to_usize());
                         mask.refine(
                             || packets::dtz::legal_losses(mat, packet, &[!0; 64], false),
                             |j| {
                                 Some(
-                                    net.lookup(data, packet * packet::SIDE + j, squares)?
+                                    net.lookup(data, mat, packet * packet::SIDE + j, squares)?
                                         == Wdl::Loss,
                                 )
                             },

@@ -43,14 +43,24 @@ impl Encoding {
         match self {
             Self::Dense => super::dense::encode(mat.key(), data),
             Self::Packets(policy) => super::packets::encode::encode(policy, mat, data, resets),
-            Self::Nnue => {
-                let wdl = super::nnue::encode(mat, data)?;
-                let mut out = crate::format::record(mat.key(), crate::format::Kind::Nnue, &wdl);
-                super::packets::encode::distances(data, mat, tile_budget(mat), &mut out)?;
-                Ok(out)
-            }
+            Self::Nnue => Self::encode_nnue(mat, data, None),
             Self::Rows => super::packets::encode::rows(mat, data, resets),
         }
+    }
+
+    /// Rebuild all corrections from solver labels, including for custom models.
+    pub fn encode_nnue<const N: usize>(
+        mat: Material<N>,
+        data: &[u8],
+        model: Option<&[u8]>,
+    ) -> io::Result<Vec<u8>>
+    where
+        Material<N>: Indexed<N>,
+    {
+        let wdl = super::nnue::encode(mat, data, model)?;
+        let mut out = crate::format::record(mat.key(), crate::format::Kind::Nnue, &wdl);
+        super::packets::encode::distances(data, mat, tile_budget(mat), &mut out)?;
+        Ok(out)
     }
 
     pub fn select<const N: usize>(mat: Material<N>) -> Self {

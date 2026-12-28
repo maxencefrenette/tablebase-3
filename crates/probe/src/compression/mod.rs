@@ -8,4 +8,6 @@ pub(crate) mod packets;
 #[cfg(feature = "encode")]
 pub use encode::{Encoding, ILLEGAL, Policy};
 
+#[cfg(feature = "training")]
+pub use nnue::train;
 pub use packets::slices;

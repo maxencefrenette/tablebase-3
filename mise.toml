@@ -41,3 +41,7 @@ if [ ! -f data/tablebase/large.wdl ]; then
 fi
 cargo test --release --workspace -- --ignored --test-threads=1
 """
+
+[tasks.train-nnue]
+description = "Train a quantized WDL network for one material class"
+run = "cargo run --release -p tablebase-3 --features training -- train-nnue"
