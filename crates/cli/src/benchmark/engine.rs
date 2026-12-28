@@ -22,7 +22,6 @@ pub(super) struct Engine {
     output: BufReader<ChildStdout>,
     pub(super) cardinality: usize,
     pub(super) last_hits: u64,
-    pub(super) last_wdl: f64,
     pub(super) last_nodes: u64,
     pub(super) nodes: u64,
     pub(super) interior_hits: u64,
@@ -68,7 +67,6 @@ impl Engine {
             output,
             cardinality: 0,
             last_hits: 0,
-            last_wdl: 0.0,
             last_nodes: 0,
             nodes: 0,
             interior_hits: 0,
@@ -135,12 +133,6 @@ impl Engine {
                         .parse()?;
                 }
             }
-            if let Some((_, tail)) = line.split_once(" wdl ") {
-                let mut values = tail.split_whitespace();
-                let w: f64 = values.next().ok_or("missing UCI wins")?.parse()?;
-                let l: f64 = values.nth(1).ok_or("missing UCI losses")?.parse()?;
-                self.last_wdl = (w - l) / 1000.0;
-            }
             if let Some(value) = line.trim_end().strip_prefix(prefix) {
                 return Ok(value.to_owned());
             }
@@ -148,7 +140,6 @@ impl Engine {
     }
 
     pub(super) fn new_game(&mut self) -> Result<()> {
-        self.last_wdl = 0.0;
         self.send("ucinewgame")?;
         self.send("isready")?;
         self.until("readyok")?;
@@ -166,7 +157,6 @@ impl Engine {
 
     pub(super) fn choose(&mut self, pos: &Chess, history: &str, go: &str) -> Result<Move> {
         self.last_hits = 0;
-        self.last_wdl = 0.0;
         self.last_nodes = 0;
         self.send(history)?;
         let start = Instant::now();
@@ -193,5 +183,5 @@ impl Engine {
 }
 
 pub(super) fn default_binary() -> PathBuf {
-    crate::workspace_root().join("stockfish/src/stockfish")
+    crate::workspace_root().join("target/release/stockfish-12-classical")
 }

@@ -1,0 +1,171 @@
+diff --git a/search.cpp b/search.cpp
+index b79fa6be..723aebab 100644
+--- a/search.cpp
++++ b/search.cpp
+@@ -1944,9 +1944,10 @@ void Tablebases::rank_root_moves(Position& pos, Search::RootMoves& rootMoves) {
+
+     // Tables with fewer pieces than SyzygyProbeLimit are searched with
+     // ProbeDepth == DEPTH_ZERO
+-    if (Cardinality > MaxCardinality)
++    const int limit = Tb3Limit ? Tb3Limit : MaxCardinality;
++    if (Cardinality > limit)
+     {
+-        Cardinality = MaxCardinality;
++        Cardinality = limit;
+         ProbeDepth = 0;
+     }
+
+@@ -1961,6 +1962,12 @@ void Tablebases::rank_root_moves(Position& pos, Search::RootMoves& rootMoves) {
+             dtz_available = false;
+             RootInTB = root_probe_wdl(pos, rootMoves);
+         }
++        // Trace missing roots even when every move captures into a known table.
++        if (RootInTB && popcount(pos.pieces()) > MaxCardinality)
++        {
++            probe_tb3(pos, tb3_probe_wdl);
++            RootInTB = false;
++        }
+     }
+
+     if (RootInTB)
+@@ -1979,4 +1986,6 @@ void Tablebases::rank_root_moves(Position& pos, Search::RootMoves& rootMoves) {
+         for (auto& m : rootMoves)
+             m.tbRank = 0;
+     }
++    if (Tb3Limit)
++        Cardinality = tb3_probe_limit(popcount(pos.pieces()), Cardinality);
+ }
+diff --git a/syzygy/tbprobe.cpp b/syzygy/tbprobe.cpp
+index 4d682f1a..efdd1a5f 100644
+--- a/syzygy/tbprobe.cpp
++++ b/syzygy/tbprobe.cpp
+@@ -36,6 +36,7 @@
+ #include "../uci.h"
+
+ #include "tbprobe.h"
++#include "tablebase_probe.h"
+
+ #ifndef _WIN32
+ #include <fcntl.h>
+@@ -53,6 +54,13 @@
+ using namespace Tablebases;
+
+ int Tablebases::MaxCardinality;
++int Tablebases::Tb3Limit;
++
++int Tablebases::probe_tb3(const Position& pos, Tb3Probe probe) {
++    return probe(pos.pieces(WHITE), pos.pieces(BLACK), pos.pieces(PAWN), pos.pieces(KNIGHT),
++                 pos.pieces(BISHOP), pos.pieces(ROOK), pos.pieces(QUEEN), pos.pieces(KING),
++                 pos.side_to_move(), pos.ep_square());
++}
+
+ namespace {
+
+@@ -1262,9 +1270,19 @@ WDLScore search(Position& pos, ProbeState* result) {
+ /// safe, nor it needs to be.
+ void Tablebases::init(const std::string& paths) {
+
++    if (Tb3Limit && paths == TBFile::Paths)
++        return;
++
++    Tb3Limit = 0;
+     TBTables.clear();
+     MaxCardinality = 0;
+     TBFile::Paths = paths;
++    if (paths.rfind("tb3:", 0) == 0)
++    {
++        MaxCardinality = tb3_load(paths.c_str() + 4, &Tb3Limit);
++        sync_cout << "info string tb3 cardinality " << Tb3Limit << sync_endl;
++        return;
++    }
+
+     if (paths.empty() || paths == "<empty>")
+         return;
+@@ -1415,6 +1433,14 @@ void Tablebases::init(const std::string& paths) {
+ WDLScore Tablebases::probe_wdl(Position& pos, ProbeState* result) {
+
+     *result = OK;
++    if (Tb3Limit)
++    {
++        int value = probe_tb3(pos, tb3_probe_wdl);
++        if (value != INT32_MAX)
++            return WDLScore(value);
++        *result = FAIL;
++        return WDLDraw;
++    }
+     return search<false>(pos, result);
+ }
+
+@@ -1447,6 +1473,14 @@ WDLScore Tablebases::probe_wdl(Position& pos, ProbeState* result) {
+ int Tablebases::probe_dtz(Position& pos, ProbeState* result) {
+
+     *result = OK;
++    if (Tb3Limit)
++    {
++        int value = probe_tb3(pos, tb3_probe_dtz);
++        if (value != INT32_MAX)
++            return value;
++        *result = FAIL;
++        return 0;
++    }
+     WDLScore wdl = search<true>(pos, result);
+
+     if (*result == FAIL || wdl == WDLDraw) // DTZ tables don't store draws
+diff --git a/syzygy/tbprobe.h b/syzygy/tbprobe.h
+index b998989b..2c6f18a8 100644
+--- a/syzygy/tbprobe.h
++++ b/syzygy/tbprobe.h
+@@ -23,6 +23,8 @@
+
+ #include "../search.h"
+
++#include "tablebase_probe.h"
++
+ namespace Tablebases {
+
+ enum WDLScore {
+@@ -44,6 +46,8 @@ enum ProbeState {
+ };
+
+ extern int MaxCardinality;
++extern int Tb3Limit;
++int probe_tb3(const Position&, Tb3Probe);
+
+ void init(const std::string& paths);
+ WDLScore probe_wdl(Position& pos, ProbeState* result);
+diff --git a/uci.cpp b/uci.cpp
+index bc0ee0a0..336b77f2 100644
+--- a/uci.cpp
++++ b/uci.cpp
+@@ -19,6 +19,7 @@
+ #include <cassert>
+ #include <cmath>
+ #include <iostream>
++#include "tablebase_probe.h"
+ #include <sstream>
+ #include <string>
+
+@@ -266,6 +267,11 @@ void UCI::loop(int argc, char* argv[]) {
+       else if (token == "go")         go(pos, is, states);
+       else if (token == "position")   position(pos, is, states);
+       else if (token == "ucinewgame") Search::clear();
++      else if (token == "tb3coverage")
++      {
++          Threads.main()->wait_for_search_finished();
++          tb3_coverage();
++      }
+       else if (token == "isready")    sync_cout << "readyok" << sync_endl;
+
+       // Additional custom non-UCI commands, mainly for debugging.
+diff --git a/ucioption.cpp b/ucioption.cpp
+index 5e747a7f..4b50f59b 100644
+--- a/ucioption.cpp
++++ b/ucioption.cpp
+@@ -79,6 +79,6 @@ void init(OptionsMap& o) {
+   o["SyzygyProbeDepth"]      << Option(1, 1, 100);
+   o["Syzygy50MoveRule"]      << Option(true);
+   o["SyzygyProbeLimit"]      << Option(7, 0, 7);
+-  o["Use NNUE"]              << Option(true, on_use_NNUE);
++  o["Use NNUE"]              << Option(false, on_use_NNUE);
+   o["EvalFile"]              << Option(EvalFileDefaultName, on_eval_file);
+ }

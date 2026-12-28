@@ -182,7 +182,7 @@ impl Cache {
 
     pub fn validate(&self, settings: &Settings, engine: &str, book: &str) -> Result<()> {
         if self.engine != engine || self.book != book || &self.settings != settings {
-            return Err("cache mismatch: engine (including embedded NNUE), book, selection or time control changed".into());
+            return Err("cache mismatch: engine, book, selection or time control changed".into());
         }
         Ok(())
     }
@@ -223,7 +223,7 @@ impl Cache {
     }
 }
 
-pub fn different(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> BTreeSet<String> {
+fn different(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> BTreeSet<String> {
     a.keys()
         .chain(b.keys())
         .filter(|k| a.get(*k) != b.get(*k))
@@ -232,7 +232,7 @@ pub fn different(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> 
 }
 
 // A DTZ probe also reads WDL. "i" denotes internal WDL lookups.
-pub fn probe_keys(keys: &BTreeSet<String>) -> BTreeSet<String> {
+fn probe_keys(keys: &BTreeSet<String>) -> BTreeSet<String> {
     let mut out = keys.clone();
     for key in keys {
         if let Some(name) = key.strip_prefix("w:") {

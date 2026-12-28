@@ -24,7 +24,7 @@ const HELP: &str =
          [--dir DIR] [--engine FILE] [--save NAME] [--chart FILE]
        tablebase-3 benchmark-frontier --report NAME [--report NEXT ...] [--against OLD ...] [--chart FILE]
 Play 2,500 12-piece Fishtest opening pairs by default. Use all available cores unless
---jobs N is supplied. Each worker holds two engines (about 550 MiB together).
+--jobs N is supplied. Each worker holds two engines (Stockfish 12 classical by default).
 Each opening gets six games, both colors for each tier against raw Stockfish.
 One thread per engine, 4 MiB hash, 1 second + 10 ms per move.
 --dir defaults to data/tablebase. --save retains complete openings under
@@ -152,7 +152,6 @@ fn matches(
                                         [&mut raw, &mut assisted],
                                         starts[row.id].clone(),
                                         [White, Black][side],
-                                        None,
                                     )?;
                                 }
                             }

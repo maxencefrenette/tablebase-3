@@ -2,6 +2,7 @@ use super::*;
 use crate::positions::sample;
 use fastrand::Rng;
 use shakmaty::{CastlingMode, EnPassantMode, Position, fen::Fen};
+use std::collections::BTreeSet;
 // Some UCI tests require an exact four-piece cut-off. Extract just that
 // fixture from the installed family instead of keeping a fourth archive.
 struct FourMan {
@@ -80,7 +81,7 @@ fn trace_repeats_dependencies_after_cached_answers() -> Result<()> {
     for _ in 0..2 {
         for _ in 0..2 {
             engine.send("d")?;
-            assert_eq!(engine.until("Tablebases DTZ:")?.trim(), "1 (1)");
+            assert_eq!(engine.until("Tablebases DTZ:")?.trim(), "1 (Success)");
         }
         // Rxa6 wins immediately and probes the four-piece child.
         assert!(engine.coverage()?.iter().any(|k| k == "i:KRPvK"));
@@ -159,17 +160,17 @@ fn probes_agree_with_rust() -> Result<()> {
         engine.send("d")?;
         let reply = engine.until("Tablebases WDL:")?;
         let expected = match tb.probe_wdl(&pos) {
-            Ok(Wdl::Loss) => "-2 (1)",
-            Ok(Wdl::Draw) => "0 (1)",
-            Ok(Wdl::Win) => "2 (1)",
-            Err(_) if pos.board().occupied().count() == 6 => "0 (0)",
+            Ok(Wdl::Loss) => "Loss (Success)",
+            Ok(Wdl::Draw) => "Draw (Success)",
+            Ok(Wdl::Win) => "Win (Success)",
+            Err(_) if pos.board().occupied().count() == 6 => "Draw (Failed)",
             Err(err) => return Err(err.into()),
         };
         assert_eq!(reply.trim(), expected, "{fen}");
         assert_eq!(
             engine.until("Tablebases DTZ:")?.trim(),
             tb.probe_dtz(&pos)
-                .map_or_else(|| "0 (0)".into(), |d| format!("{d} (1)")),
+                .map_or_else(|| "0 (Failed)".into(), |d| format!("{d} (Success)")),
             "{fen}"
         );
         Ok(())

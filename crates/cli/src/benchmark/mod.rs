@@ -10,7 +10,6 @@ use crate::positions::material;
 use cache::{Cache, Index, Settings};
 
 mod engine;
-mod forecast;
 mod game;
 mod history;
 mod openings;
@@ -24,7 +23,6 @@ use shakmaty::{
     Color::{Black, White},
 };
 use std::{
-    collections::BTreeSet,
     error::Error,
     fs::File,
     io::Write,
@@ -64,21 +62,15 @@ Run mise run benchmark-setup once to get started.
   --no-underpromotions Allow queen promotions only when filtering starts.
   --captures-only Exclude starts requiring promotions to reach NAME.
   --count         Show eligibility without running games.
-  --engine FILE   Stockfish binary (default stockfish/src/stockfish).
+  --engine FILE   Stockfish binary (default target/release/stockfish-12-classical).
   --tier NAME     Use small, medium or large (default largest installed).
   --tables FILE   Candidate tablebase instead of --tier.
   --baseline-tables FILE  Compare against an earlier version.
-  --forecast      With --baseline-tables, add a post-match estimate using
-                  the first playable position with at most seven pieces.
-                  Assume no earlier effect. Use without --coverage.
   --log FILE      Write each replayed candidate game to TSV.
   --verbose       Include probe counts, timing, nodes and pair histogram.
 
 Timed screens rerun both versions against raw Stockfish on affected pairs.
-These screens and timed --coverage --baseline-tables matches also report a
-delta adjusted by the forecast before the first changed probe. This assumes
-no earlier effect and zero gain on skipped games. For full confirmation omit
---changed and --coverage.
+Elo uses completed game results. Omit --changed for a full comparison.
 Use --against NAME --count [--coverage] to inspect a saved run.
 Filtering selects starting positions. All loaded tables remain active.
 Use benchmark-speed for Stockfish trace or random probe timing.";
@@ -89,7 +81,6 @@ struct Match<'a> {
     baseline: Option<&'a Path>,
     table: &'a Path,
     incumbent: Option<&'a Path>,
-    watch: Option<BTreeSet<String>>,
     mode: Mode,
     cardinality: usize,
 }
@@ -127,11 +118,6 @@ impl Match<'_> {
                             .incumbent
                             .map(|p| Engine::start(self.binary, Some(p), self.mode))
                             .transpose()?;
-                        if self.watch.is_some() {
-                            for engine in engines.iter_mut().chain(&mut incumbent) {
-                                engine.send("setoption name UCI_ShowWDL value true")?;
-                            }
-                        }
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&id) = work.get(i) else {
@@ -141,7 +127,7 @@ impl Match<'_> {
                             let color = if id.is_multiple_of(2) { White } else { Black };
                             let [control, candidate] = &mut engines;
                             let mut play_one = |opponent: &mut Engine| {
-                                play([control, opponent], pos.clone(), color, self.watch.as_ref())
+                                play([control, opponent], pos.clone(), color)
                             };
                             // Counterbalance order within each pair. Each timed run
                             // has a fresh raw opponent game and independent clocks.
@@ -225,7 +211,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     let args = &original;
     let mut jobs = thread::available_parallelism().map_or(1, usize::from);
     let mut binary = default_binary();
-    let mut forecast = false;
     let mut replay = None;
     let (mut table, mut baseline, mut log) = (path, None, None);
     let mut no_underpromotions = false;
@@ -254,7 +239,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             "--against" => against = Some(value()?),
             "--changed" => changed = Some(value()?),
             "--coverage" => coverage = true,
-            "--forecast" => forecast = true,
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
@@ -267,15 +251,10 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         jobs = n
     }
     if replay.is_some()
-        && (filter.is_none()
-            || captures_only
-            || no_underpromotions
-            || against.is_some()
-            || forecast)
+        && (filter.is_none() || captures_only || no_underpromotions || against.is_some())
     {
         return Err(
-            "--replay requires --table and cannot use --against, --forecast or promotion filters"
-                .into(),
+            "--replay requires --table and cannot use --against or promotion filters".into(),
         );
     }
     if changed.is_some() && against.is_none() {
@@ -283,9 +262,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     }
     if baseline.is_some() && against.is_some() {
         return Err("saved comparisons always use raw Stockfish as opponent".into());
-    }
-    if forecast && (baseline.is_none() || coverage || count) {
-        return Err("--forecast requires --baseline-tables without --coverage or --count".into());
     }
     if count && (save.is_some() || log.is_some()) {
         return Err("--count does not write games".into());
@@ -534,13 +510,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
             }
         }
     }
-    let watch = if let Some(base) = baseline.as_ref().filter(|_| coverage) {
-        let prior = cache::payloads(&tablebase_probe::Tablebase::load(base)?);
-        let changed = cache::different(&prior, &tables);
-        (!changed.is_empty()).then(|| cache::probe_keys(&changed))
-    } else {
-        keys.as_ref().map(cache::probe_keys)
-    };
     let runner = Match {
         binary: &binary,
         jobs,
@@ -548,7 +517,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         table: &table,
         incumbent: incumbent.as_deref(),
         mode,
-        watch,
         cardinality,
     };
     runner.run(&starts, &pending, |id, g, other| {
@@ -568,14 +536,11 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         return Err("incumbent snapshot changed during run".into());
     }
     let prior = old.map(|c| c.games).unwrap_or_default();
-    let mut games: Vec<Game> = games
+    let games: Vec<Game> = games
         .into_iter()
         .enumerate()
         .map(|(i, g)| g.unwrap_or_else(|| prior[i].clone()))
         .collect();
-    if forecast && let Some(base) = &baseline {
-        forecast::apply(&binary, base, jobs, &mut games)?;
-    }
     if cache::archive_hash(&table)? != database
         || baseline.as_deref().map(cache::archive_hash).transpose()? != control_hash
         || cache::hash(&binary)? != engine
@@ -595,16 +560,6 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
     }
     println!("Scored {} color-reversed pairs", actual.len() / 2);
     stats::summary(&actual, &reference, verbose, cardinality, replay.is_some());
-    if forecast {
-        stats::screen(
-            &actual,
-            &reference,
-            pairs,
-            "reached ≤7 pieces (assumes no earlier effect)",
-        );
-    } else if runner.watch.is_some() {
-        stats::screen(&actual, &reference, pairs, "reached a changed probe");
-    }
     println!(
         "Database {bytes} bytes | elapsed {:.2}s",
         started.elapsed().as_secs_f64()

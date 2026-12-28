@@ -4,7 +4,7 @@ This is a highly optimized chess end-game tablebase that seeks to gain as much e
 
 ### Elo gains
 
-Measured against Stockfish 17 with probing disabled at 1s+10ms, using a book of 10 million positions.
+Pilot with Stockfish 12 classical on both sides, probing enabled versus disabled, at 1s + 10ms per move. Each tier played both colors from the same 48 positions drawn from 10 million Fishtest endgames.
 
 ![Endgame Elo gain over raw Stockfish by cumulative storage, with paired 95% confidence intervals](docs/frontier.svg)
 

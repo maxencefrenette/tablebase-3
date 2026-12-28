@@ -2,14 +2,12 @@
 use super::{Engine, Mode, Result};
 use serde::{Deserialize, Serialize};
 use shakmaty::{Chess, Color, Color::Black, EnPassantMode, Position, fen::Fen, uci::UciMove};
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Game {
     pub(super) coverage: Vec<String>,
     pub(super) flagged: Option<usize>,
     pub(super) points: usize, // half-points for the assisted side
-    #[serde(default)]
-    pub(super) prior: Option<f64>, // assisted expectation in [-1, 1] at the selected trigger
     pub(super) termination: String,
     pub(super) history: String,
     pub(super) hits: u64,
@@ -65,12 +63,7 @@ pub(super) fn terminal(
     None
 }
 // Never adjudicate a game using WDL or an engine evaluation.
-pub(super) fn play(
-    mut engines: [&mut Engine; 2],
-    mut pos: Chess,
-    assisted: Color,
-    watch: Option<&BTreeSet<String>>,
-) -> Result<Game> {
+pub(super) fn play(mut engines: [&mut Engine; 2], mut pos: Chess, assisted: Color) -> Result<Game> {
     let mut clock = Clock([Duration::from_secs(1); 2]);
     for engine in &mut engines {
         engine.new_game()?;
@@ -80,8 +73,6 @@ pub(super) fn play(
     let control_hits = engines[0].total_hits;
     let interior = engines[1].interior_hits;
     let mut first_hit = None;
-    let mut coverage = Vec::new();
-    let mut prior = None;
     let mut flagged = None;
     let mut history = format!(
         "position fen {} moves",
@@ -100,24 +91,6 @@ pub(super) fn play(
         let before_move = engine.elapsed;
         let m = engine.choose(&pos, &history, &clock.go())?;
         let spent = engine.elapsed - before_move;
-        if engine.mode == Mode::Trace
-            && prior.is_none()
-            && let Some(watch) = watch
-        {
-            let keys = engine.coverage()?;
-            if keys.iter().any(|k| watch.contains(k)) {
-                // The other engine's prediction predates this search. A
-                // change on the first move gets the neutral forecast.
-                prior = Some(if enabled {
-                    -engines[0].last_wdl
-                } else {
-                    engines[1].last_wdl
-                });
-            }
-            if enabled {
-                coverage.extend(keys);
-            }
-        }
         if !clock.charge(pos.turn(), spent) {
             flagged = Some(usize::from(enabled));
             let score = if pos.has_insufficient_material(!pos.turn()) {
@@ -139,16 +112,13 @@ pub(super) fn play(
     if engines[0].mode == Mode::Trace {
         engines[0].coverage()?; // clear control probes between games
     }
-    if engines[1].mode == Mode::Trace {
-        coverage.extend(engines[1].coverage()?);
-        if watch.is_some() {
-            coverage.sort_unstable();
-            coverage.dedup();
-        }
-    }
+    let coverage = if engines[1].mode == Mode::Trace {
+        engines[1].coverage()?
+    } else {
+        Vec::new()
+    };
     Ok(Game {
         coverage,
-        prior,
         flagged,
         points,
         termination: termination.to_string(),

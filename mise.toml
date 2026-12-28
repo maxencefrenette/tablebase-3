@@ -2,11 +2,8 @@
 rust = "1.100.1"
 
 [tasks.stockfish]
-description = "Build Stockfish with the Rust tablebase library"
-run = """
-cargo build --release -p tablebase-probe
-make -C stockfish/src -j4 build ARCH=native EXTRALDFLAGS=../../target/release/libtablebase_probe.a
-"""
+description = "Build Stockfish 12 classical with the Rust tablebase library"
+run = "sh scripts/build-stockfish.sh"
 
 [tasks.benchmark-setup]
 description = "Build Stockfish and prepare the Fishtest endgame book"
