@@ -172,20 +172,21 @@ pub(super) fn append(
     path: &Path,
 ) -> io::Result<()> {
     let mut work = BTreeMap::new();
-    for tier in plan.tiers() {
-        for (name, regions) in &tier.regions {
-            let pieces = material(name).map_err(io::Error::other)?;
-            let n = pieces.len();
-            if !(6..=10).contains(&n) || material_name(&pieces) != *name || regions.is_empty() {
-                return Err(io::Error::other(format!("invalid region material {name}")));
-            }
-            if n > max {
-                continue;
-            }
-            let order = (n, name.matches('P').count(), name);
-            if work.insert(order, (pieces, regions)).is_some() {
-                return Err(io::Error::other(format!("duplicate regions for {name}")));
-            }
+    for (name, class) in &plan.classes {
+        let Some(regions) = &class.regions else {
+            continue;
+        };
+        let pieces = material(name).map_err(io::Error::other)?;
+        let n = pieces.len();
+        if !(6..=10).contains(&n) || material_name(&pieces) != *name || regions.is_empty() {
+            return Err(io::Error::other(format!("invalid region material {name}")));
+        }
+        if n > max {
+            continue;
+        }
+        let order = (n, name.matches('P').count(), name);
+        if work.insert(order, (pieces, regions)).is_some() {
+            return Err(io::Error::other(format!("duplicate regions for {name}")));
         }
     }
     if work.is_empty() {

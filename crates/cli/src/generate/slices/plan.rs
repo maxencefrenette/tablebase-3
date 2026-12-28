@@ -28,117 +28,109 @@ struct Class {
 fn classes(plan: &Plan) -> io::Result<Vec<Class>> {
     let mut out = BTreeMap::new();
     let materials = Material::<4>::classes();
-    for tier in plan.tiers() {
-        for name in tier.slice_dtz.keys() {
-            if !tier.slices.contains_key(name) {
-                return Err(io::Error::other(format!(
-                    "slice_dtz requires slices for {name} in the same tier"
-                )));
-            }
-        }
-        for (name, spec) in &tier.slices {
-            let invalid =
-                || io::Error::other(format!("invalid or duplicate slices for {name}: {spec:?}"));
-            let m = *materials
-                .iter()
-                .find(|m| m.name() == *name)
-                .ok_or_else(invalid)?;
-            let family = Family::new(m).ok_or_else(invalid)?;
-            let mut groups = BTreeMap::new();
-            let mut add = |key: &str, starts: &str, all: bool| -> io::Result<()> {
-                let valid = |s: &str, range: std::ops::RangeInclusive<u8>| {
-                    s.len() == 2 && s.bytes().all(|v| range.contains(&v))
-                };
-                if !valid(key, b'a'..=b'h')
-                    || (starts != "all"
-                        && !starts.split_whitespace().all(|s| valid(s, b'2'..=b'7')))
-                {
-                    return Err(invalid());
-                }
-                let files = [key.as_bytes()[0], key.as_bytes()[1]].map(|c| (c - b'a') as usize);
-                let mut positions = roots(family, files);
-                if all && positions.is_empty() {
-                    return Ok(());
-                }
-                if starts != "all" {
-                    positions.retain(|&[a, b]| {
-                        let first = a.rank() as u8 + 1;
-                        let second = b.rank() as u8 + 1;
-                        if family.opposed && files[0] == files[1] && first >= second {
-                            return false;
-                        }
-                        let second = if family.opposed { 9 - second } else { second };
-                        starts.split_whitespace().any(|pair| {
-                            first >= pair.as_bytes()[0] - b'0'
-                                && second >= pair.as_bytes()[1] - b'0'
-                        })
-                    });
-                }
-                if positions.is_empty() || groups.insert(key.to_owned(), positions).is_some() {
-                    return Err(invalid());
-                }
-                Ok(())
+    for (name, class) in &plan.classes {
+        let Some(spec) = &class.slices else {
+            continue;
+        };
+        let invalid =
+            || io::Error::other(format!("invalid or duplicate slices for {name}: {spec:?}"));
+        let m = *materials
+            .iter()
+            .find(|m| m.name() == *name)
+            .ok_or_else(invalid)?;
+        let family = Family::new(m).ok_or_else(invalid)?;
+        let mut groups = BTreeMap::new();
+        let mut add = |key: &str, starts: &str, all: bool| -> io::Result<()> {
+            let valid = |s: &str, range: std::ops::RangeInclusive<u8>| {
+                s.len() == 2 && s.bytes().all(|v| range.contains(&v))
             };
-            match spec {
-                Slices::All(s) if s == "all" => {
-                    for a in 'a'..='h' {
-                        for b in 'a'..='h' {
-                            add(&format!("{a}{b}"), "all", true)?
-                        }
-                    }
-                }
-                Slices::Files(spec) => {
-                    for (keys, starts) in spec {
-                        if keys.trim().is_empty() {
-                            return Err(invalid());
-                        }
-                        for k in keys.split_whitespace() {
-                            add(k, starts, false)?
-                        }
-                    }
-                }
-                _ => return Err(invalid()),
-            }
-            let mut distances = HashMap::new();
-            if let Some(d) = tier.slice_dtz.get(name) {
-                if family.mobile[1] != shakmaty::Role::Bishop {
-                    return Err(io::Error::other(format!(
-                        "{name} requires a bishop as second mobile piece for slice_dtz"
-                    )));
-                }
-
-                for (dark, keys) in [(true, &d.dark), (false, &d.light)] {
-                    for k in keys.split_whitespace() {
-                        if k.len() != 4 || !k.is_ascii() {
-                            return Err(invalid());
-                        }
-                        let pair = [
-                            k[..2].parse().map_err(|_| invalid())?,
-                            k[2..].parse().map_err(|_| invalid())?,
-                        ];
-                        if !groups.values().any(|g| g.contains(&pair))
-                            || distances.insert(pair, dark).is_some()
-                        {
-                            return Err(invalid());
-                        }
-                    }
-                }
-            }
-            if groups.is_empty()
-                || out
-                    .insert(
-                        m.key(),
-                        Class {
-                            m,
-                            family,
-                            groups,
-                            distances,
-                        },
-                    )
-                    .is_some()
+            if !valid(key, b'a'..=b'h')
+                || (starts != "all" && !starts.split_whitespace().all(|s| valid(s, b'2'..=b'7')))
             {
                 return Err(invalid());
             }
+            let files = [key.as_bytes()[0], key.as_bytes()[1]].map(|c| (c - b'a') as usize);
+            let mut positions = roots(family, files);
+            if all && positions.is_empty() {
+                return Ok(());
+            }
+            if starts != "all" {
+                positions.retain(|&[a, b]| {
+                    let first = a.rank() as u8 + 1;
+                    let second = b.rank() as u8 + 1;
+                    if family.opposed && files[0] == files[1] && first >= second {
+                        return false;
+                    }
+                    let second = if family.opposed { 9 - second } else { second };
+                    starts.split_whitespace().any(|pair| {
+                        first >= pair.as_bytes()[0] - b'0' && second >= pair.as_bytes()[1] - b'0'
+                    })
+                });
+            }
+            if positions.is_empty() || groups.insert(key.to_owned(), positions).is_some() {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        match spec {
+            Slices::All(s) if s == "all" => {
+                for a in 'a'..='h' {
+                    for b in 'a'..='h' {
+                        add(&format!("{a}{b}"), "all", true)?
+                    }
+                }
+            }
+            Slices::Files(spec) => {
+                for (keys, starts) in spec {
+                    if keys.trim().is_empty() {
+                        return Err(invalid());
+                    }
+                    for k in keys.split_whitespace() {
+                        add(k, starts, false)?
+                    }
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        let mut distances = HashMap::new();
+        if let Some(d) = &class.colors {
+            if family.mobile[1] != shakmaty::Role::Bishop {
+                return Err(io::Error::other(format!(
+                    "{name} requires a bishop as second mobile piece for targeted DTZ"
+                )));
+            }
+
+            for (dark, keys) in [(true, &d.dark), (false, &d.light)] {
+                for k in keys.split_whitespace() {
+                    if k.len() != 4 || !k.is_ascii() {
+                        return Err(invalid());
+                    }
+                    let pair = [
+                        k[..2].parse().map_err(|_| invalid())?,
+                        k[2..].parse().map_err(|_| invalid())?,
+                    ];
+                    if !groups.values().any(|g| g.contains(&pair))
+                        || distances.insert(pair, dark).is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
+        }
+        if groups.is_empty()
+            || out
+                .insert(
+                    m.key(),
+                    Class {
+                        m,
+                        family,
+                        groups,
+                        distances,
+                    },
+                )
+                .is_some()
+        {
+            return Err(invalid());
         }
     }
     Ok(out.into_values().collect())
@@ -355,7 +347,7 @@ mod tests {
             "aa: '77'",
             "aa: '22', 'aa bb': '32'",
         ] {
-            let plan:Plan=serde_yaml_ng::from_str(&format!("move_dependencies_forward: true\nsmall: {{}}\nmedium: {{}}\nlarge: {{slices: {{KRPvKRP: {{{files}}}}}}}")).unwrap();
+            let plan:Plan=serde_yaml_ng::from_str(&format!("small: {{}}\nmedium: {{}}\nlarge:\n  classes:\n    KRPvKRP:\n      wdl: {{{files}}}")).unwrap();
             assert!(classes(&plan).is_err(), "{files}");
         }
     }

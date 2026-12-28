@@ -157,7 +157,12 @@ records without solving. Each solver job can use around 2 GiB.
 --max-men N generates through N pieces. At 6–10 it uses the slices and regions
 in config.yaml. Each region specifies one square list per piece in material order.
 Keep regions small. The solver holds all combinations for a class in memory.
-Only proven WDL values are stored. See config.yaml for an example.
+Only proven WDL values are stored. Example for --max-men 10:
+large:
+  classes:
+    KQPPPPPPPvK:
+      regions:
+        - [f6, 'g6 g7 h6', a2, b2, c2, d2, e2, f2, g2, h8]
 --base supplies an existing five-piece or larger archive. Solved groups are
 cached in data/generation/ by default. --fresh bypasses this cache and the base.
 The default is up to four jobs. Use a release build.";
@@ -213,6 +218,7 @@ The default is up to four jobs. Use a release build.";
             return Err("--fresh and --base conflict".into());
         }
         let plan = tablebase_3::config::Plan::load(&config)?;
+        tiers::validate_generation(&plan)?;
         return tiers::rebuild(dir, &plan, |stage, out| {
             let base = if let Some(path) = input {
                 path

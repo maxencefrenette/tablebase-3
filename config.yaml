@@ -1,182 +1,289 @@
-# Each tier inherits earlier records. Slice keys are canonical pawn files.
-# Rank pairs are minima from each pawn's own side. Multiple pairs are alternatives.
-# "all" includes every canonical placement, even passed pawns on the same file.
-# dtz lists five-piece distances starting in that tier. Unlisted classes
-# use WDL only. wdl moves a five-piece outcome ahead of its dependencies.
-# For arbitrary 6–10 piece material, regions selects square domains in
-# material order. "*" allows every square. Both turns are considered.
-# Example under large (generate --max-men 10):
-#   regions:
-#     KQPPPPPPPvK:
-#       - [f6, "g6 g7 h6", a2, b2, c2, d2, e2, f2, g2, h8]
-move_dependencies_forward: true
-
 small:
   pieces: [3, 4]
   classes:
-    - KNPvKN
-    - KPPPvK
-    - KQPvKB
-    - KQPvKN
-    - KRPvKR
-  wdl:
-    - KBPvKB
-    - KBPvKP
-    - KNPvKP
-    - KPPvKB
-    - KPPvKN
-    - KPPvKP
-    - KPPvKQ
-    - KPPvKR
-    - KQPvKP
-    - KQPvKQ
-    - KQPvKR
-    - KRPvKP
-  dtz:
-    - KRBvKR
-    - KRNvKR
+    KBBBvK: [wdl]
+    KBBNvK: [wdl]
+    KBBPvK: [wdl]
+    KBNNvK: [wdl]
+    KBNPvK: [wdl]
+    KBNvKN: [wdl]
+    KBPPvK: [wdl]
+    KBPvKB: [wdl]
+    KBPvKP: [wdl]
+    KNNNvK: [wdl]
+    KNNPvK: [wdl]
+    KNNvKN: [wdl]
+    KNPPvK: [wdl]
+    KNPvKN: [wdl]
+    KNPvKP: [wdl]
+    KPPPvK: [wdl]
+    KPPvKB: [wdl]
+    KPPvKN: [wdl]
+    KPPvKP: [wdl]
+    KPPvKQ: [wdl]
+    KPPvKR: [wdl]
+    KQBBvK: [wdl]
+    KQBNvK: [wdl]
+    KQBPvK: [wdl]
+    KQBvKB: [wdl]
+    KQBvKN: [wdl]
+    KQNNvK: [wdl]
+    KQNPvK: [wdl]
+    KQNvKB: [wdl]
+    KQNvKN: [wdl]
+    KQPPvK: [wdl]
+    KQPvKB: [wdl]
+    KQPvKN: [wdl]
+    KQPvKP: [wdl]
+    KQPvKQ: [wdl]
+    KQPvKR: [wdl]
+    KQQBvK: [wdl]
+    KQQNvK: [wdl]
+    KQQPvK: [wdl]
+    KQQQvK: [wdl]
+    KQQRvK: [wdl]
+    KQQvKB: [wdl]
+    KQQvKN: [wdl]
+    KQRBvK: [wdl]
+    KQRNvK: [wdl]
+    KQRPvK: [wdl]
+    KQRRvK: [wdl]
+    KQRvKB: [wdl]
+    KQRvKN: [wdl]
+    KQRvKR: [wdl]
+    KRBBvK: [wdl]
+    KRBNvK: [wdl]
+    KRBPvK: [wdl]
+    KRBvKR: [wdl, dtz]
+    KRNNvK: [wdl]
+    KRNPvK: [wdl]
+    KRNvKN: [wdl]
+    KRNvKR: [wdl, dtz]
+    KRPPvK: [wdl]
+    KRPvKP: [wdl]
+    KRPvKR: [wdl]
+    KRRBvK: [wdl]
+    KRRNvK: [wdl]
+    KRRPvK: [wdl]
+    KRRRvK: [wdl]
+    KRRvKR: [wdl]
 
 medium:
-  pieces: [5]
-  slices:
+  classes:
+    KBBvKB: [wdl, dtz]
+    KBBvKN: [wdl, dtz]
+    KBBvKP: [wdl]
+    KBBvKQ: [wdl]
+    KBBvKR: [wdl, dtz]
+    KBNvKB: [wdl, dtz]
+    KBNvKN: [dtz]
+    KBNvKP: [wdl]
+    KBNvKQ: [wdl]
+    KBNvKR: [wdl, dtz]
+    KBPvKN: [wdl]
+    KBPvKQ: [wdl]
+    KBPvKR: [wdl]
+    KNNvKB: [wdl, dtz]
+    KNNvKN: [dtz]
+    KNNvKP: [wdl, dtz]
+    KNNvKQ: [wdl]
+    KNNvKR: [wdl, dtz]
+    KNPvKB: [wdl]
+    KNPvKQ: [wdl]
+    KNPvKR: [wdl]
+    KPPvKP: [dtz]
+    KQBvKP: [wdl]
+    KQBvKQ: [wdl]
+    KQBvKR: [wdl]
+    KQNvKP: [wdl]
+    KQNvKQ: [wdl]
+    KQNvKR: [wdl]
+    KQPvKP: [dtz]
+    KQPvKQ: [dtz]
+    KQQvKP: [wdl]
+    KQQvKQ: [wdl]
+    KQQvKR: [wdl]
+    KQRvKP: [wdl]
+    KQRvKQ: [wdl]
+    KRBvKB: [wdl, dtz]
+    KRBvKN: [wdl, dtz]
+    KRBvKP: [wdl]
+    KRBvKQ: [wdl]
+    KRNvKB: [wdl]
+    KRNvKP: [wdl]
+    KRNvKQ: [wdl]
+    KRPvKB: [wdl]
+    KRPvKN: [wdl]
+    KRPvKQ: [wdl, dtz]
+    KRPvKR: [dtz]
+    KRRvKB: [wdl]
+    KRRvKN: [wdl]
+    KRRvKP: [wdl]
+    KRRvKQ: [wdl]
+    KRRvKR: [dtz]
+
     KBPvKBP:
-      aa: "23"
-      bb: "26 34"
-      cc: "24"
-      dd: "34"
+      wdl:
+        aa: "23"
+        bb: "26 34"
+        cc: "24"
+        dd: "34"
+
     KBPvKNP:
-      aa: "22"
-      bb: "34 43 52"
-      cc: "34 43"
-      dd: "35 44 53"
+      wdl:
+        aa: "22"
+        bb: "34 43 52"
+        cc: "34 43"
+        dd: "35 44 53"
+
     KNPvKNP:
-      aa cc: "22"
-      bb: "23"
-      dd: "34"
+      wdl:
+        aa cc: "22"
+        bb: "23"
+        dd: "34"
+
     KQPPvKB:
-      ab bc: "33 42"
+      wdl:
+        ab bc: "33 42"
+
     KQPvKBP:
-      aa: "22"
-      bb: "25 34 43 52"
-      cc: "24 43 52"
-      dd: "35 43"
+      wdl:
+        aa: "22"
+        bb: "25 34 43 52"
+        cc: "24 43 52"
+        dd: "35 43"
+
     KQPvKNP:
-      aa: "32"
-      bb: "24 43"
-      cc: "34 43 62"
-      dd: "35 44 53"
+      wdl:
+        aa: "32"
+        bb: "24 43"
+        cc: "34 43 62"
+        dd: "35 44 53"
+
     KQPvKRP:
-      aa: "26 33 42"
-      bb cc: "34 43"
-      dd: "35 44 53"
+      wdl:
+        aa: "26 33 42"
+        bb cc: "34 43"
+        dd: "35 44 53"
+
     KRPPvKB:
-      ab ac bc: "24 33 42"
-      ad: "26 34 43"
-      ae: "35 44"
-      af: "24 43"
-      ag: "24 42"
-      ah: "24"
-      bd bf: "24 33"
-      bg: "27 34"
-      cd: "34 43"
+      wdl:
+        ab ac bc: "24 33 42"
+        ad: "26 34 43"
+        ae: "35 44"
+        af: "24 43"
+        ag: "24 42"
+        ah: "24"
+        bd bf: "24 33"
+        bg: "27 34"
+        cd: "34 43"
+
     KRPPvKN:
-      ab ac ag bc bf: "24 33 42"
-      ad bd: "33"
-      ae: "43"
-      af: "24 42"
-      ah bg: "24 33"
-      cd: "34"
+      wdl:
+        ab ac ag bc bf: "24 33 42"
+        ad bd: "33"
+        ae: "43"
+        af: "24 42"
+        ah bg: "24 33"
+        cd: "34"
+
     KRPPvKR:
-      aa cc ce: "34"
-      ab bc: "22"
-      ac ag bf: "24 33 42"
-      ad bd: "35 44 53"
-      ae cd: "34 43"
-      af: "25 34 43 52"
-      ah bg: "24 33"
-      bb: "24"
-      be: "45 54"
-      cf: "27 35 44"
-      de: "45"
-  dtz:
-    - KBBvKB
-    - KBBvKN
-    - KBBvKR
-    - KBNvKB
-    - KBNvKN
-    - KBNvKR
-    - KNNvKB
-    - KNNvKN
-    - KNNvKP
-    - KNNvKR
-    - KPPvKP
-    - KQPvKP
-    - KQPvKQ
-    - KRBvKB
-    - KRBvKN
-    - KRPvKQ
-    - KRPvKR
-    - KRRvKR
+      wdl:
+        aa cc ce: "34"
+        ab bc: "22"
+        ac ag bf: "24 33 42"
+        ad bd: "35 44 53"
+        ae cd: "34 43"
+        af: "25 34 43 52"
+        ah bg: "24 33"
+        bb: "24"
+        be: "45 54"
+        cf: "27 35 44"
+        de: "45"
 
 large:
-  pieces: [6]
-  slices:
+  classes:
+    KBBvKP: [dtz]
+    KBBvKQ: [dtz]
+    KBNvKQ: [dtz]
+    KBPvKB: [dtz]
+    KBPvKN: [dtz]
+    KBPvKP: [dtz]
+    KBPvKR: [dtz]
+    KNNvKQ: [dtz]
+    KNPvKB: [dtz]
+    KNPvKN: [dtz]
+    KNPvKP: [dtz]
+    KNPvKR: [dtz]
+    KPPvKB: [dtz]
+    KPPvKN: [dtz]
+    KPPvKQ: [dtz]
+    KPPvKR: [dtz]
+    KQBvKQ: [dtz]
+    KQNvKQ: [dtz]
+    KQQvKQ: [dtz]
+    KQRvKQ: [dtz]
+    KQRvKR: [dtz]
+    KRBvKQ: [dtz]
+    KRNvKQ: [dtz]
+    KRPvKB: [dtz]
+    KRPvKP: [dtz]
+
     KBPPvKB:
-      ab: "22"
+      wdl:
+        ab: "22"
+
     KBPPvKN:
-      ab: "22"
+      wdl:
+        ab: "22"
+
     KBPPvKR:
-      ab: "22"
+      wdl:
+        ab: "22"
+
     KNPPvKB:
-      ab: "22"
-    KNPPvKN: all
+      wdl:
+        ab: "22"
+
+    KNPPvKN:
+      wdl: all
+
     KNPPvKR:
-      ab: "22"
+      wdl:
+        ab: "22"
+
     KQPPvKN:
-      ab: "33 42"
-      bc: "34"
+      wdl:
+        ab: "33 42"
+        bc: "34"
+
     KQPPvKQ:
-      ab ac af ag bc bd be bf bg cd cf: "22"
+      wdl:
+        ab ac af ag bc bd be bf bg cd cf: "22"
+
     KQPPvKR:
-      ab ac bc: "33 42"
-      ag: "43"
+      wdl:
+        ab ac bc: "33 42"
+        ag: "43"
+
     KQPvKQP:
-      aa ab af ag bb bf bg cc dd: "22"
+      wdl:
+        aa ab af ag bb bf bg cc dd: "22"
+
     KRPPvKQ:
-      ab: "22"
+      wdl:
+        ab: "22"
+
     KRPvKBP:
-      aa ab ba bb cc dd: "22"
+      wdl:
+        aa ab ba bb cc dd: "22"
+      dtz:
+        dark: "a4a5 c4c5 b2a6 b3a5 b5b7 a4b6 b3b4 a2a3"
+        light: "a3a4 a5a6 b2a5 a3a5 b6b7"
+
     KRPvKNP:
-      aa ab ac bb cc dd: "22"
-    KRPvKRP: all
-  # Canonical pawn squares and the bishop square color to store.
-  slice_dtz:
-    KRPvKBP:
-      dark: "a4a5 c4c5 b2a6 b3a5 b5b7 a4b6 b3b4 a2a3"
-      light: "a3a4 a5a6 b2a5 a3a5 b6b7"
-  dtz:
-    - KBBvKP
-    - KBBvKQ
-    - KBNvKQ
-    - KBPvKB
-    - KBPvKN
-    - KBPvKP
-    - KBPvKR
-    - KNNvKQ
-    - KNPvKB
-    - KNPvKN
-    - KNPvKP
-    - KNPvKR
-    - KPPvKB
-    - KPPvKN
-    - KPPvKQ
-    - KPPvKR
-    - KQBvKQ
-    - KQNvKQ
-    - KQQvKQ
-    - KQRvKQ
-    - KQRvKR
-    - KRBvKQ
-    - KRNvKQ
-    - KRPvKB
-    - KRPvKP
+      wdl:
+        aa ab ac bb cc dd: "22"
+
+    KRPvKRP:
+      wdl: all

@@ -54,143 +54,99 @@ fn classes(tb: &Tablebase) -> Result<BTreeMap<usize, Target>> {
     Ok(classes)
 }
 
-trait Allocation {
-    fn allocation(&self, classes: &BTreeMap<usize, Target>) -> Result<BTreeMap<usize, usize>>;
-    fn overrides(
-        &self,
-        allocation: &BTreeMap<usize, usize>,
-    ) -> Result<BTreeMap<(usize, bool), usize>>;
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    wdl: usize,
+    dtz: Option<usize>,
 }
-impl Allocation for Plan {
-    fn allocation(&self, classes: &BTreeMap<usize, Target>) -> Result<BTreeMap<usize, usize>> {
-        let mut defaults = BTreeMap::new();
-        let mut explicit = BTreeMap::new();
-        for (i, tier) in [&self.small, &self.medium, &self.large]
-            .into_iter()
-            .enumerate()
-        {
-            for &count in &tier.pieces {
-                if !(3..=10).contains(&count) {
-                    return Err(format!("unsupported piece count {count}").into());
-                }
-                if defaults.insert(count, i).is_some() {
-                    return Err(format!("{count} pieces listed more than once").into());
-                }
-            }
-            for name in tier.classes.iter().chain(tier.slices.keys()) {
-                let target = Target::from_pieces(&crate::positions::material(name)?)?;
-                if !classes.contains_key(&target.key()) {
-                    return Err(format!("{name} is missing from the input archive").into());
-                }
-                if explicit.insert(target.key(), i).is_some() {
-                    return Err(format!("{name} listed more than once").into());
-                }
+
+/// Check the same dependency rules before starting a potentially long solve.
+pub fn validate_generation(plan: &Plan) -> Result<()> {
+    use tablebase_probe::material::Material;
+    let mut targets = BTreeMap::new();
+    for t in Material::<2>::classes()
+        .into_iter()
+        .map(Target::Pair)
+        .chain(Material::<3>::classes().into_iter().map(Target::Triple))
+    {
+        targets.insert(t.key(), t);
+    }
+    for (name, c) in &plan.classes {
+        if c.slices.is_some() {
+            let t = Target::from_pieces(&crate::positions::material(name)?)?;
+            targets.insert(t.key(), t);
+        }
+    }
+    if plan.pieces.get(&3) != Some(&0) {
+        return Err("small must include three-piece tables".into());
+    }
+    allocation(plan, &targets)?;
+    Ok(())
+}
+
+fn allocation(
+    plan: &Plan,
+    classes: &BTreeMap<usize, Target>,
+) -> Result<BTreeMap<usize, Placement>> {
+    for (name, c) in &plan.classes {
+        if c.regions.is_none() {
+            let t = Target::from_pieces(&crate::positions::material(name)?)?;
+            if !classes.contains_key(&t.key()) {
+                return Err(format!("{name} is missing from the input archive").into());
             }
         }
-        let mut allocation = BTreeMap::new();
-        for (&key, &t) in classes {
-            let count = match t {
-                Target::Slider(_) => 3,
-                Target::Pair(_) => 4,
-                Target::Triple(_) => 5,
-                Target::Quad(_) => 6,
-            };
-            let &tier = explicit
-                .get(&key)
-                .or_else(|| defaults.get(&count))
-                .ok_or_else(|| format!("no tier for {} ({count} pieces)", t.name()))?;
-            if count == 3 && tier != 0 {
-                return Err(format!("{} is required in the base archive", t.name()).into());
-            }
-            allocation.insert(key, tier);
+    }
+    let mut placements = BTreeMap::new();
+    for (&key, &t) in classes {
+        let name = t.name();
+        let class = plan.classes.get(&name);
+        let count = name.len() - 1;
+        let wdl = class
+            .and_then(|c| c.wdl)
+            .or_else(|| plan.pieces.get(&count).copied())
+            .ok_or_else(|| format!("no tier for {name} ({count} pieces)"))?;
+        if count == 3 && wdl != 0 {
+            return Err(format!("{name} is required in the base archive").into());
         }
-        for (&key, &t) in classes {
-            let tier = allocation[&key];
-            let mut order = Vec::new();
-            t.plan(&mut order);
-            for dep in order {
-                let entry = allocation
-                    .get_mut(&dep.key())
-                    .ok_or_else(|| format!("{} requires {}", t.name(), dep.name()))?;
-                if *entry > tier
-                    && (!self.move_dependencies_forward || explicit.contains_key(&dep.key()))
-                {
-                    return Err(format!(
-                        "{} requires {} in {} or earlier",
-                        t.name(),
-                        dep.name(),
-                        NAMES[tier]
-                    )
-                    .into());
-                }
-                *entry = (*entry).min(tier);
-            }
-        }
-        Ok(allocation)
+        let dtz = class.and_then(|c| c.dtz);
+        placements.insert(key, Placement { wdl, dtz });
     }
 
-    // Only a WDL probe can skip quiet promotions. Winning distances also
-    // inspect the outcomes of promoted positions. Keep the original class
-    // plan as the earliest point where all those answers are available.
-    fn overrides(
-        &self,
-        allocation: &BTreeMap<usize, usize>,
-    ) -> Result<BTreeMap<(usize, bool), usize>> {
-        let mut changes = BTreeMap::new();
-        for (i, tier) in [&self.small, &self.medium, &self.large]
-            .into_iter()
-            .enumerate()
-        {
-            for (distance, list) in [(false, &tier.wdl), (true, &tier.dtz)] {
-                for name in list {
-                    let t = Target::from_pieces(&crate::positions::material(name)?)?;
-                    let key = t.key();
-                    if !matches!(t, Target::Triple(_)) {
-                        return Err(
-                            format!("only five-piece records can move separately: {name}").into(),
-                        );
-                    }
-                    let &full = allocation
-                        .get(&key)
-                        .ok_or_else(|| format!("{name} is missing from the input archive"))?;
-                    if distance {
-                        if i < full {
-                            return Err(format!("place {name} DTZ with or after the class").into());
-                        }
-                    } else {
-                        if i >= full {
-                            return Err(format!("place {name} WDL before the class").into());
-                        }
-                        // Captures (including promotion captures) still need
-                        // their four-piece outcomes in this prefix.
-                        let mut deps = Vec::new();
-                        t.plan(&mut deps);
-                        for dep in deps {
-                            if matches!(dep, Target::Pair(_)) && allocation[&dep.key()] > i {
-                                return Err(format!(
-                                    "{name} WDL requires {} in {} or earlier",
-                                    dep.name(),
-                                    NAMES[i]
-                                )
-                                .into());
-                            }
-                        }
-                    }
-                    if changes.insert((key, distance), i).is_some() {
-                        return Err(format!("duplicate record override for {name}").into());
-                    }
-                }
+    // Five-piece WDL needs captures only. DTZ also follows quiet promotions.
+    // Target::plan includes the transitive dependencies of each child.
+    for (&key, &t) in classes {
+        let placement = placements[&key];
+        let mut order = Vec::new();
+        t.plan(&mut order);
+        order.pop();
+        for dep in order {
+            let required = if matches!((t, dep), (Target::Triple(_), Target::Triple(_))) {
+                let Some(tier) = placement.dtz else { continue };
+                tier
+            } else {
+                placement.wdl
+            };
+            let entry = placements
+                .get(&dep.key())
+                .ok_or_else(|| format!("{} requires {}", t.name(), dep.name()))?;
+            if entry.wdl > required {
+                return Err(format!(
+                    "{} requires {} WDL in {} or earlier",
+                    t.name(),
+                    dep.name(),
+                    NAMES[required]
+                )
+                .into());
             }
         }
-        Ok(changes)
     }
+    Ok(placements)
 }
 
 fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
     plan.check_slices(tb)?;
     let classes = classes(tb)?;
-    let allocation = plan.allocation(&classes)?;
-    let mut overrides = plan.overrides(&allocation)?;
+    let mut allocation = allocation(plan, &classes)?;
     // Use solver order, independent of the previous tier assignment. Moving
     // a class out and back must reproduce exactly the original layer hashes.
     let mut sections: [BTreeMap<_, _>; 3] = Default::default();
@@ -200,9 +156,10 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
             if r.kind == format::Kind::Sparse {
                 let name = tablebase_probe::material_name(&tablebase_probe::sparse::pieces(r.key)?);
                 let layer = plan
-                    .tiers()
-                    .iter()
-                    .position(|t| t.regions.contains_key(&name))
+                    .classes
+                    .get(&name)
+                    .filter(|c| c.regions.is_some())
+                    .and_then(|c| c.wdl)
                     .ok_or_else(|| format!("missing region allocation for {name}"))?;
                 sections[layer].insert(((5, 0, r.key), false), &data[r.whole]);
                 continue;
@@ -214,19 +171,31 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
                 Target::Quad(m) => (4, m.pawns(), m.key()),
             };
             let key = (order, r.kind == format::Kind::Distances);
-            let layer = match overrides.remove(&(r.key, key.1)) {
-                Some(_) if r.kind == format::Kind::Dense => {
+            let placement = allocation.get_mut(&r.key).unwrap();
+            let layer = if key.1 {
+                placement.dtz.take().ok_or_else(|| {
+                    format!(
+                        "unassigned DTZ for {}, regenerate to change coverage",
+                        classes[&r.key].name()
+                    )
+                })?
+            } else {
+                if r.kind == format::Kind::Dense
+                    && placement
+                        .dtz
+                        .take()
+                        .is_some_and(|tier| tier != placement.wdl)
+                {
                     return Err("dense WDL and DTZ cannot be split".into());
                 }
-                Some(layer) => layer,
-                None => allocation[&r.key],
+                placement.wdl
             };
             if sections[layer].insert(key, &data[r.whole]).is_some() {
                 return Err("duplicate material record".into());
             }
         }
     }
-    if let Some(((key, _), _)) = overrides.first_key_value() {
+    if let Some((key, _)) = allocation.iter().find(|(_, p)| p.dtz.is_some()) {
         return Err(format!("no separate DTZ record for {}", classes[key].name()).into());
     }
     let mut parent = None;
@@ -314,10 +283,9 @@ pub fn run(args: &[String], default: &Path, dir: &Path) -> Result<()> {
     let help = format!(
         "Usage: tablebase-3 generate --tiers [--tables FILE] [--config FILE] [--out DIR]
 Partition the active archive into nested layers without solving positions.
-Default plan: config.yaml. Each tier lists piece counts and optional classes.
-Named classes override piece counts. Set move_dependencies_forward to false
-to reject missing prerequisites in earlier tiers. For five-piece classes,
-wdl lists outcomes to load earlier and dtz lists the distances included at that tier.
+Each tier in config.yaml lists its additions. Use pieces for three and four men,
+[wdl], [dtz] or [wdl, dtz] for five, and slices or regions for larger classes.
+Dependencies must already be available in the same tier or earlier.
 The combined limit is {} GB.",
         format::LIMIT_GB
     );
@@ -350,72 +318,69 @@ mod tests {
         Target::from_pieces(&crate::positions::material(name).unwrap()).unwrap()
     }
 
-    #[test]
-    fn moving_a_class_brings_its_dependencies_with_it() {
-        let mut targets = Vec::new();
-        target("KRPvKR").plan(&mut targets);
-        target("KQPvKQ").plan(&mut targets);
-        let classes = targets.into_iter().map(|t| (t.key(), t)).collect();
-        let mut plan: Plan = serde_yaml_ng::from_str(
-            "move_dependencies_forward: true\nsmall: {pieces: [3,4], classes: [KRPvKR]}\nmedium: {pieces: [5]}\nlarge: {pieces: [6]}"
-        ).unwrap();
-        let placement = plan.allocation(&classes).unwrap();
-        for name in ["KRPvKR", "KQRvKR", "KRNvKR", "KRvKR"] {
-            assert_eq!(placement[&target(name).key()], 0);
-        }
-        assert_eq!(placement[&target("KQPvKQ").key()], 1);
-        plan.move_dependencies_forward = false;
-        assert!(plan.allocation(&classes).is_err());
-        plan.move_dependencies_forward = true;
-        plan.large.classes.push("KRNvKR".into());
-        assert!(plan.allocation(&classes).is_err());
-        plan.large.classes = vec!["KRvKRP".into()];
-        assert!(plan.allocation(&classes).is_err());
-        plan.large.classes = vec!["KPPvKP".into()];
-        assert!(plan.allocation(&classes).is_err());
+    fn example(small: &str, medium: &str, large: &str) -> Result<Plan> {
+        Ok(serde_yaml_ng::from_str(&format!(
+            "small: {{pieces: [3, 4], classes: {small}}}\nmedium: {{classes: {medium}}}\nlarge: {{classes: {large}}}"
+        ))?)
     }
 
     #[test]
-    fn separate_records_keep_capture_dependencies_and_layer_order() -> Result<()> {
+    fn configured_layers_have_all_dependencies() -> Result<()> {
+        validate_generation(&Plan::workspace()?)
+    }
+
+    #[test]
+    fn reject_duplicate_missing_or_reversed_records() {
+        for (small, medium) in [
+            ("{KRPvKR: [wdl]}", "{KRPvKR: [wdl]}"),
+            ("{KRPvKR: [wdl, dtz]}", "{KRPvKR: [dtz]}"),
+            ("{KRPvKR: [dtz]}", "{KRPvKR: [wdl]}"),
+            ("{KRPvKR: []}", "{}"),
+            ("{KRPvKR: [wdl, wdl]}", "{}"),
+            ("{KRvKRP: [wdl]}", "{}"),
+        ] {
+            assert!(example(small, medium, "{}").is_err());
+        }
+    }
+
+    #[test]
+    fn promotion_dependencies_must_arrive_by_dtz() -> Result<()> {
         let mut targets = Vec::new();
-        target("KPPvKP").plan(&mut targets);
-        let classes = targets.into_iter().map(|t| (t.key(), t)).collect();
-        let mut plan: Plan = serde_yaml_ng::from_str(
-            "move_dependencies_forward: true
-small: {pieces: [3,4], wdl: [KPPvKP]}
-medium: {pieces: [5]}
-large: {pieces: [6], dtz: [KPPvKP]}",
-        )?;
-        let mut allocation = plan.allocation(&classes)?;
-        let changes = plan.overrides(&allocation)?;
-        let id = target("KPPvKP").key();
-        assert_eq!(changes[&(id, false)], 0);
-        assert_eq!(changes[&(id, true)], 2);
-        assert_eq!(allocation[&target("KQPvKP").key()], 1);
-        plan.small.wdl.push("KPvKPP".into());
-        assert!(plan.overrides(&allocation).is_err());
-        plan.small.wdl.pop();
-        plan.small.dtz.push("KPPvKP".into());
-        assert!(plan.overrides(&allocation).is_err());
-        plan.small.dtz.clear();
-        allocation.insert(target("KPPvK").key(), 1);
-        assert!(plan.overrides(&allocation).is_err());
+        target("KRPvKR").plan(&mut targets);
+        let classes = targets.iter().map(|&t| (t.key(), t)).collect();
+        let promotions = targets
+            .iter()
+            .filter(|t| matches!(t, Target::Triple(_)) && t.name() != "KRPvKR")
+            .map(|t| format!("{}: [wdl]", t.name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let medium = format!("{{{promotions}}}");
+        let early = example("{KRPvKR: [wdl, dtz]}", &medium, "{}")?;
+        assert!(
+            allocation(&early, &classes)
+                .unwrap_err()
+                .to_string()
+                .contains("requires")
+        );
+        let split = example("{KRPvKR: [wdl]}", &medium, "{KRPvKR: [dtz]}")?;
+        let placement = allocation(&split, &classes)?;
+        let id = target("KRPvKR").key();
+        assert_eq!(placement[&id].wdl, 0);
+        assert_eq!(placement[&id].dtz, Some(2));
+        assert_eq!(placement[&target("KQRvKR").key()].wdl, 1);
+        assert!(allocation(&example("{KRPvKR: [wdl]}", "{}", "{}")?, &classes).is_err());
         Ok(())
     }
 
     #[test]
     fn piece_counts_come_from_the_plan() -> Result<()> {
-        let mut plan: Plan = serde_yaml_ng::from_str(
-            "move_dependencies_forward: true\nsmall: {pieces: [3]}\nmedium: {pieces: [4]}\nlarge: {pieces: [5,6]}",
-        )?;
+        let mut plan: Plan =
+            serde_yaml_ng::from_str("small: {pieces: [3]}\nmedium: {pieces: [4]}\nlarge: {}")?;
         let t = target("KRvKR");
         let classes = BTreeMap::from([(t.key(), t)]);
-        assert_eq!(plan.allocation(&classes)?[&t.key()], 1);
-        plan.small.pieces.push(4);
-        assert!(plan.allocation(&classes).is_err());
-        plan.small.pieces.clear();
-        plan.medium.pieces.clear();
-        assert!(plan.allocation(&classes).is_err());
+        assert_eq!(allocation(&plan, &classes)?[&t.key()].wdl, 1);
+        plan.pieces.clear();
+        assert!(allocation(&plan, &classes).is_err());
         Ok(())
     }
 
@@ -453,15 +418,19 @@ large: {pieces: [6], dtz: [KPPvKP]}",
         let stage = std::env::temp_dir().join(format!("repack-{}", fastrand::u64(..)));
         fs::create_dir(&stage)?;
         let result = (|| -> Result<()> {
-            // Keep one class in large even when using a five-piece fixture.
-            let config = stage.join("alternative.yaml");
-            let original = "move_dependencies_forward: true
-small: {pieces: [3, 4], classes: [KQPvKQ]}
-medium: {pieces: [5]}
-large: {pieces: [6], classes: [KPPPvK]}
-";
-            fs::write(&config, original)?;
-            pack(&input, &stage, &config)?;
+            let mut plan = Plan::workspace()?;
+            let max = Tablebase::load(&input)?.max_pieces();
+            plan.classes.retain(|name, _| name.len() <= max + 1);
+            for (name, c) in &mut plan.classes {
+                if name.len() == 6 {
+                    c.wdl = Some(1);
+                    if c.dtz.is_some() {
+                        c.dtz = Some(2)
+                    }
+                }
+            }
+            plan.classes.get_mut("KQPvKQ").unwrap().wdl = Some(0);
+            pack_plan(&input, &stage, &plan)?;
             let mut seen = BTreeMap::new();
             let mut size = 0;
             let hashes = || {
@@ -487,12 +456,11 @@ large: {pieces: [6], classes: [KPPPvK]}
             let large = stage.join("large.wdl");
             // Split both direct rows and ordinary packets. The small
             // tier must answer WDL even when promotion tables are absent.
-            let split = "move_dependencies_forward: true
-small: {pieces: [3,4], wdl: [KRPvKR, KPPvKP, KBPvKP]}
-medium: {pieces: [5]}
-large: {pieces: [6], dtz: [KRPvKR, KPPvKP, KBPvKP]}";
-            fs::write(&config, split)?;
-            pack(&large, &stage, &config)?;
+            plan.classes.get_mut("KQPvKQ").unwrap().wdl = Some(1);
+            for name in ["KRPvKR", "KPPvKP", "KBPvKP"] {
+                plan.classes.get_mut(name).unwrap().wdl = Some(0);
+            }
+            pack_plan(&large, &stage, &plan)?;
             for name in LAYERS {
                 let tb = Tablebase::load(stage.join(name))?;
                 let distance = name == "large.wdl";
@@ -513,11 +481,12 @@ large: {pieces: [6], dtz: [KRPvKR, KPPvKP, KBPvKP]}";
                 }
             }
             assert_eq!(fingerprints(&large)?, seen);
-            fs::write(&config, original.replace("KQPvKQ", "KRPvKR"))?;
-            pack(&large, &stage, &config)?;
             assert_ne!(hashes(), expected);
-            fs::write(&config, original)?;
-            pack(&large, &stage, &config)?;
+            for name in ["KRPvKR", "KPPvKP", "KBPvKP"] {
+                plan.classes.get_mut(name).unwrap().wdl = Some(1);
+            }
+            plan.classes.get_mut("KQPvKQ").unwrap().wdl = Some(0);
+            pack_plan(&large, &stage, &plan)?;
             assert_eq!(hashes(), expected);
             Ok(())
         })();
