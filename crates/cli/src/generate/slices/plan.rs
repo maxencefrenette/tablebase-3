@@ -1,186 +1,270 @@
-//! Six-piece space allocation by material, pawn files and advancement.
-//! Every retained region is closed under quiet moves and pawn pushes up
-//! to promotion. Captures use the usual dependencies in Target.
-use super::{Family, Segment, build, roots};
-use crate::generate::Target;
-use std::{fs::File, io, path::Path, sync::Mutex};
+//! Compile YAML into independent pawn-file jobs. A file pair shares one
+//! codebook, so changing any of its ranks requires rebuilding that pair.
+use super::{Family, Segment, build, codec, roots};
+use crate::{
+    config::{Plan, Slices},
+    generate::{Target, cache::Cache},
+};
+use shakmaty::Square;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io,
+    sync::Mutex,
+};
 use tablebase_probe::{
     Tablebase,
     format::{self, Kind},
     material::Material,
 };
 
-// Each file pair has one or more starting rank pairs. Ranks are measured
-// from each pawn's own side. For example ("ab ac", "24 42") requires the
-// a-pawn or its partner to have reached at least its fourth rank. A pawn
-// may keep advancing, so a stored position never needs an omitted push.
-// File pairs are canonical under reflection and, when valid, color swap.
-type Groups = &'static [(&'static str, &'static str)];
-// With interchangeable pawns (or identical officers on opposing sides),
-// reflection and swapping leave 20 file pairs. "all" also keeps same-file
-// pawns that have already passed each other.
-const ALL_PAIRS: Groups = &[(
-    "aa ab ac ad ae af ag ah bb bc bd be bf bg cc cd ce cf dd de",
-    "all",
-)];
-const SELECTION: &[(&str, Groups)] = &[
-    ("KBPPvKB", &[("ab", "22")]),
-    ("KBPPvKN", &[("ab", "22")]),
-    ("KBPPvKR", &[("ab", "22")]),
-    (
-        "KBPvKBP",
-        &[("aa", "23"), ("bb", "26 34"), ("cc", "24"), ("dd", "34")],
-    ),
-    (
-        "KBPvKNP",
-        &[
-            ("aa", "22"),
-            ("bb", "34 43 52"),
-            ("cc", "34 43"),
-            ("dd", "35 44 53"),
-        ],
-    ),
-    ("KNPPvKB", &[("ab", "22")]),
-    ("KNPPvKN", ALL_PAIRS),
-    ("KNPPvKR", &[("ab", "22")]),
-    ("KNPvKNP", &[("aa cc", "22"), ("bb", "23"), ("dd", "34")]),
-    ("KQPPvKB", &[("ab bc", "33 42")]),
-    ("KQPPvKN", &[("ab", "33 42"), ("bc", "34")]),
-    ("KQPPvKQ", &[("ab ac af ag bc bd be bf bg cd cf", "22")]),
-    ("KQPPvKR", &[("ab ac bc", "33 42"), ("ag", "43")]),
-    (
-        "KQPvKBP",
-        &[
-            ("aa", "22"),
-            ("bb", "25 34 43 52"),
-            ("cc", "24 43 52"),
-            ("dd", "35 43"),
-        ],
-    ),
-    (
-        "KQPvKNP",
-        &[
-            ("aa", "32"),
-            ("bb", "24 43"),
-            ("cc", "34 43 62"),
-            ("dd", "35 44 53"),
-        ],
-    ),
-    ("KQPvKQP", &[("aa ab af ag bb bf bg cc dd", "22")]),
-    (
-        "KQPvKRP",
-        &[("aa", "26 33 42"), ("bb cc", "34 43"), ("dd", "35 44 53")],
-    ),
-    (
-        "KRPPvKB",
-        &[
-            ("ab ac bc", "24 33 42"),
-            ("ad", "26 34 43"),
-            ("ae", "35 44"),
-            ("af", "24 43"),
-            ("ag", "24 42"),
-            ("ah", "24"),
-            ("bd bf", "24 33"),
-            ("bg", "27 34"),
-            ("cd", "34 43"),
-        ],
-    ),
-    (
-        "KRPPvKN",
-        &[
-            ("ab ac ag bc bf", "24 33 42"),
-            ("ad bd", "33"),
-            ("ae", "43"),
-            ("af", "24 42"),
-            ("ah bg", "24 33"),
-            ("cd", "34"),
-        ],
-    ),
-    ("KRPPvKQ", &[("ab", "22")]),
-    (
-        "KRPPvKR",
-        &[
-            ("aa cc ce", "34"),
-            ("ab bc", "22"),
-            ("ac ag bf", "24 33 42"),
-            ("ad bd", "35 44 53"),
-            ("ae cd", "34 43"),
-            ("af", "25 34 43 52"),
-            ("ah bg", "24 33"),
-            ("bb", "24"),
-            ("be", "45 54"),
-            ("cf", "27 35 44"),
-            ("de", "45"),
-        ],
-    ),
-    ("KRPvKBP", &[("aa ab ba bb cc dd", "22")]),
-    ("KRPvKNP", &[("aa ab ac bb cc dd", "22")]),
-    ("KRPvKRP", ALL_PAIRS),
-];
-
-fn files(m: Material<4>) -> Option<Groups> {
-    let name = m.name();
-    SELECTION
-        .iter()
-        .find_map(|&(class, pairs)| (name == class).then_some(pairs))
-}
-
-pub(crate) fn selected(m: Material<4>) -> bool {
-    files(m).is_some()
-}
-
-fn groups(
+type Pair = [Square; 2];
+struct Class {
     m: Material<4>,
-) -> io::Result<impl Iterator<Item = (Family, Vec<[shakmaty::Square; 2]>)>> {
-    let choices = files(m).ok_or_else(|| io::Error::other("unsupported six-piece material"))?;
-    let family = Family::new(m)
-        .ok_or_else(|| io::Error::other("expected two pawns and two mobile pieces"))?;
-    Ok(choices.iter().flat_map(move |&(pairs, starts)| {
-        pairs.split_ascii_whitespace().map(move |name| {
-            let files = [name.as_bytes()[0], name.as_bytes()[1]].map(|f| (f - b'a') as usize);
-            let mut positions = roots(family, files);
-            if starts == "all" {
-                return (family, positions);
-            }
-            positions.retain(|&[a, b]| {
-                let first = a.rank() as u8 + 1;
-                let second = b.rank() as u8 + 1;
-                if family.opposed && files[0] == files[1] && first >= second {
-                    return false;
-                }
-                let second = if family.opposed { 9 - second } else { second };
-                starts.split_ascii_whitespace().any(|pair| {
-                    let ranks = pair.as_bytes();
-                    first >= ranks[0] - b'0' && second >= ranks[1] - b'0'
-                })
-            });
-            (family, positions)
-        })
-    }))
+    family: Family,
+    groups: BTreeMap<String, Vec<Pair>>,
+    distances: HashMap<Pair, bool>,
 }
+fn classes(plan: &Plan) -> io::Result<Vec<Class>> {
+    let mut out = BTreeMap::new();
+    let materials = Material::<4>::classes();
+    for tier in plan.tiers() {
+        for name in tier.slice_dtz.keys() {
+            if !tier.slices.contains_key(name) {
+                return Err(io::Error::other(format!(
+                    "slice_dtz requires slices for {name} in the same tier"
+                )));
+            }
+        }
+        for (name, spec) in &tier.slices {
+            let invalid =
+                || io::Error::other(format!("invalid or duplicate slices for {name}: {spec:?}"));
+            let m = *materials
+                .iter()
+                .find(|m| m.name() == *name)
+                .ok_or_else(invalid)?;
+            let family = Family::new(m).ok_or_else(invalid)?;
+            let mut groups = BTreeMap::new();
+            let mut add = |key: &str, starts: &str, all: bool| -> io::Result<()> {
+                let valid = |s: &str, range: std::ops::RangeInclusive<u8>| {
+                    s.len() == 2 && s.bytes().all(|v| range.contains(&v))
+                };
+                if !valid(key, b'a'..=b'h')
+                    || (starts != "all"
+                        && !starts.split_whitespace().all(|s| valid(s, b'2'..=b'7')))
+                {
+                    return Err(invalid());
+                }
+                let files = [key.as_bytes()[0], key.as_bytes()[1]].map(|c| (c - b'a') as usize);
+                let mut positions = roots(family, files);
+                if all && positions.is_empty() {
+                    return Ok(());
+                }
+                if starts != "all" {
+                    positions.retain(|&[a, b]| {
+                        let first = a.rank() as u8 + 1;
+                        let second = b.rank() as u8 + 1;
+                        if family.opposed && files[0] == files[1] && first >= second {
+                            return false;
+                        }
+                        let second = if family.opposed { 9 - second } else { second };
+                        starts.split_whitespace().any(|pair| {
+                            first >= pair.as_bytes()[0] - b'0'
+                                && second >= pair.as_bytes()[1] - b'0'
+                        })
+                    });
+                }
+                if positions.is_empty() || groups.insert(key.to_owned(), positions).is_some() {
+                    return Err(invalid());
+                }
+                Ok(())
+            };
+            match spec {
+                Slices::All(s) if s == "all" => {
+                    for a in 'a'..='h' {
+                        for b in 'a'..='h' {
+                            add(&format!("{a}{b}"), "all", true)?
+                        }
+                    }
+                }
+                Slices::Files(spec) => {
+                    for (keys, starts) in spec {
+                        if keys.trim().is_empty() {
+                            return Err(invalid());
+                        }
+                        for k in keys.split_whitespace() {
+                            add(k, starts, false)?
+                        }
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+            let mut distances = HashMap::new();
+            if let Some(d) = tier.slice_dtz.get(name) {
+                if family.mobile[1] != shakmaty::Role::Bishop {
+                    return Err(io::Error::other(format!(
+                        "{name} requires a bishop as second mobile piece for slice_dtz"
+                    )));
+                }
 
-// Distribute independent file pairs across workers, starting with large
-// groups. pack() sorts the resulting segments, so scheduling never changes
-// the archive. A targeted rebuild runs the same code with a single class.
-fn solve(tb: &Tablebase, classes: &[Material<4>], jobs: usize) -> io::Result<Vec<Vec<Segment>>> {
-    let mut work = Vec::new();
-    for (i, &m) in classes.iter().enumerate() {
-        Target::Quad(m).check_deps(tb)?;
-        for (family, positions) in groups(m)? {
-            work.push((i, family, positions));
+                for (dark, keys) in [(true, &d.dark), (false, &d.light)] {
+                    for k in keys.split_whitespace() {
+                        if k.len() != 4 || !k.is_ascii() {
+                            return Err(invalid());
+                        }
+                        let pair = [
+                            k[..2].parse().map_err(|_| invalid())?,
+                            k[2..].parse().map_err(|_| invalid())?,
+                        ];
+                        if !groups.values().any(|g| g.contains(&pair))
+                            || distances.insert(pair, dark).is_some()
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                }
+            }
+            if groups.is_empty()
+                || out
+                    .insert(
+                        m.key(),
+                        Class {
+                            m,
+                            family,
+                            groups,
+                            distances,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(invalid());
+            }
         }
     }
-    work.sort_by_key(|(_, _, p)| p.len());
+    Ok(out.into_values().collect())
+}
+
+impl Plan {
+    /// Repacking can move existing records but cannot solve additional ranks.
+    /// A placement-only plan without slice specifications keeps all slices.
+    pub fn check_slices(&self, tb: &Tablebase) -> io::Result<()> {
+        use std::collections::BTreeSet;
+        let mut expected = BTreeMap::new();
+        for c in classes(self)? {
+            expected.insert(
+                (c.m.key(), false),
+                c.groups.into_values().flatten().collect::<BTreeSet<_>>(),
+            );
+            if !c.distances.is_empty() {
+                expected.insert((c.m.key(), true), c.distances.into_keys().collect());
+            }
+        }
+        if expected.is_empty() {
+            return Ok(());
+        }
+        for stream in tb.streams() {
+            for r in format::records(stream) {
+                let r = r?;
+                if r.key >= format::first_key(4) && matches!(r.kind, Kind::Slices | Kind::Distances)
+                {
+                    let positions = codec::segments(&stream[r.payload])
+                        .map(|(p, _)| p)
+                        .collect();
+                    if expected.remove(&(r.key, r.kind == Kind::Distances)) != Some(positions) {
+                        return Err(io::Error::other(format!(
+                            "{} placements differ from config, regenerate with --six",
+                            tablebase_probe::material_name(&tablebase_probe::sparse::pieces(
+                                r.key
+                            )?)
+                        )));
+                    }
+                }
+            }
+        }
+        if !expected.is_empty() {
+            return Err(io::Error::other(
+                "missing configured placements, regenerate with --six",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn solve(
+    tb: &Tablebase,
+    classes: &[Class],
+    jobs: usize,
+    cache: &Cache,
+) -> io::Result<Vec<Vec<Segment>>> {
+    let mut deps = BTreeMap::<usize, blake3::Hasher>::new();
+    for stream in tb.streams() {
+        for r in format::records(stream) {
+            let r = r?;
+            if r.key < format::first_key(4) {
+                deps.entry(r.key).or_default().update(&stream[r.whole]);
+            }
+        }
+    }
+    let mut work = Vec::new();
+    for (i, c) in classes.iter().enumerate() {
+        let t = Target::Quad(c.m);
+        t.check_deps(tb)?;
+        let mut order = Vec::new();
+        t.plan(&mut order);
+        let mut version = blake3::Hasher::new();
+        version.update(c.m.name().as_bytes());
+        for dep in order {
+            if let Some(hash) = deps.get(&dep.key()) {
+                version.update(hash.finalize().as_bytes());
+            }
+        }
+        for (files, positions) in &c.groups {
+            let mut h = version.clone();
+            for p in positions {
+                h.update(&[
+                    p[0] as u8,
+                    p[1] as u8,
+                    c.distances.get(p).map_or(2, |&d| d as u8),
+                ]);
+            }
+            work.push((
+                i,
+                format!("{}-{files}", c.m.name()),
+                positions,
+                h.finalize(),
+            ));
+        }
+    }
+    work.sort_by_key(|(_, _, p, _)| p.len());
     let workers = jobs.min(work.len());
     let queue = Mutex::new(work);
     let output: Vec<_> = classes.iter().map(|_| Mutex::new(Vec::new())).collect();
     let worker = || -> io::Result<()> {
         loop {
-            let Some((i, family, positions)) = queue.lock().unwrap().pop() else {
+            let Some((i, label, positions, key)) = queue.lock().unwrap().pop() else {
                 return Ok(());
             };
-            let segments = build(tb, family, &positions)?;
-            output[i].lock().unwrap().extend(segments);
+            let c = &classes[i];
+            let data = cache.get(&label, key, || {
+                encode(c.m, build(tb, c.family, positions, &c.distances)?)
+            })?;
+            let mut segments = BTreeMap::new();
+            for r in format::records(&data) {
+                let r = r?;
+                for (pawns, bytes) in codec::segments(&data[r.payload]) {
+                    let s = segments.entry(pawns).or_insert_with(|| Segment {
+                        pawns,
+                        wdl: Vec::new(),
+                        dtz: None,
+                    });
+                    if r.kind == Kind::Slices {
+                        s.wdl = bytes.to_vec()
+                    } else {
+                        s.dtz = Some(bytes.to_vec())
+                    }
+                }
+            }
+            output[i].lock().unwrap().extend(segments.into_values());
         }
     };
     std::thread::scope(|scope| -> io::Result<()> {
@@ -195,7 +279,6 @@ fn solve(tb: &Tablebase, classes: &[Material<4>], jobs: usize) -> io::Result<Vec
         .map(|o| o.into_inner().unwrap())
         .collect())
 }
-
 fn encode(m: Material<4>, segments: Vec<Segment>) -> io::Result<Vec<u8>> {
     let mut dtz = Vec::new();
     let mut wdl = Vec::new();
@@ -217,42 +300,34 @@ fn encode(m: Material<4>, segments: Vec<Segment>) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) fn record(m: Material<4>, tb: &Tablebase) -> io::Result<Vec<u8>> {
-    encode(m, solve(tb, &[m], 1)?.pop().unwrap())
+    let plan = Plan::workspace()?;
+    let c = classes(&plan)?
+        .into_iter()
+        .find(|c| c.m == m)
+        .ok_or_else(|| io::Error::other("no slices configured"))?;
+    let mut segments = Vec::new();
+    for positions in c.groups.values() {
+        segments.extend(build(tb, c.family, positions, &c.distances)?)
+    }
+    encode(m, segments)
 }
 
-/// Replace the optional six-piece layer, preserving the smaller records.
-/// Existing five-piece probes provide the capture oracle for all slices.
-pub fn generate_six(base: &Path, path: &Path, jobs: usize, limit: u64) -> io::Result<()> {
-    if jobs == 0 {
-        return Err(io::Error::other("jobs must be positive"));
-    }
-    let tb = Tablebase::load(base)?;
-    let mut out = format::Writer::new(File::create_new(path)?)?;
-    // Repacking the flat intermediate adds a parent digest and envelope
-    // for each extension. Include them when checking the installed size.
-    let mut bytes = (format::OVERHEAD + (format::LAYERS.len() - 1) * format::LAYER_OVERHEAD) as u64;
-    let mut partial = Vec::new();
-    for stream in tb.streams() {
-        for r in format::records(stream) {
-            let r = r?;
-            if r.kind == Kind::Slices {
-                partial.push(r.key);
-            } else if !partial.contains(&r.key) {
-                bytes += r.whole.len() as u64;
-                out.append(&stream[r.whole])?;
-            }
-        }
-    }
-    let classes: Vec<_> = Material::<4>::classes()
-        .into_iter()
-        .filter(|&m| selected(m))
-        .collect();
+pub(in crate::generate) fn append(
+    tb: &Tablebase,
+    plan: &Plan,
+    cache: &Cache,
+    jobs: usize,
+    out: &mut format::Writer<File>,
+    mut bytes: u64,
+) -> io::Result<()> {
+    let limit = format::LIMIT;
+    let classes = classes(plan)?;
     eprintln!(
         "Solving {} partial six-piece classes using {jobs} jobs",
         classes.len()
     );
-    let layers = solve(&tb, &classes, jobs)?;
-    for (m, segments) in classes.into_iter().zip(layers) {
+    let layers = solve(tb, &classes, jobs, cache)?;
+    for (Class { m, .. }, segments) in classes.into_iter().zip(layers) {
         let n = segments.len();
         let section = encode(m, segments)?;
         bytes += section.len() as u64;
@@ -264,9 +339,7 @@ pub fn generate_six(base: &Path, path: &Path, jobs: usize, limit: u64) -> io::Re
         eprintln!("{}: {n} pawn placements, {} bytes", m.name(), section.len());
         out.append(&section)?;
     }
-    out.finish()?;
-    drop(tb);
-    Tablebase::load(path)?;
+
     Ok(())
 }
 
@@ -274,51 +347,29 @@ pub fn generate_six(base: &Path, path: &Path, jobs: usize, limit: u64) -> io::Re
 mod tests {
     use super::*;
     #[test]
-    fn all_pairs_cover_every_distinct_pawn_placement() {
-        for m in Material::<4>::classes()
-            .into_iter()
-            .filter(|&m| files(m) == Some(ALL_PAIRS))
-        {
-            let family = Family::new(m).unwrap();
-            let placements: std::collections::HashSet<_> =
-                groups(m).unwrap().flat_map(|(_, pairs)| pairs).collect();
-            for a in 8..56 {
-                for b in 8..56 {
-                    if a != b {
-                        let pair = [a, b].map(shakmaty::Square::new);
-                        assert!(
-                            placements.contains(&family.canonical(pair).0),
-                            "{} {pair:?}",
-                            m.name()
-                        );
-                    }
-                }
-            }
+    fn rejects_malformed_overlapping_or_noncanonical_groups() {
+        for files in [
+            "a: '22'",
+            "ab: '12'",
+            "hh: '22'",
+            "aa: '77'",
+            "aa: '22', 'aa bb': '32'",
+        ] {
+            let plan:Plan=serde_yaml_ng::from_str(&format!("move_dependencies_forward: true\nsmall: {{}}\nmedium: {{}}\nlarge: {{slices: {{KRPvKRP: {{{files}}}}}}}")).unwrap();
+            assert!(classes(&plan).is_err(), "{files}");
         }
     }
 
     #[test]
     fn configured_pairs_are_unique_and_canonical() {
-        let mut seen = std::collections::HashSet::new();
-        for m in Material::<4>::classes()
-            .into_iter()
-            .filter(|&m| selected(m))
-        {
-            assert!(seen.insert(m.name()));
-            for &(files, starts) in files(m).unwrap() {
-                let valid = |pairs: &str, range: std::ops::RangeInclusive<u8>| {
-                    pairs
-                        .split_ascii_whitespace()
-                        .all(|pair| pair.len() == 2 && pair.bytes().all(|c| range.contains(&c)))
-                };
-                assert!(valid(files, b'a'..=b'h'));
-                assert!(starts == "all" || valid(starts, b'2'..=b'7'));
-            }
-            let mut pairs = std::collections::HashSet::new();
-            for (family, roots) in groups(m).unwrap() {
-                assert!(!roots.is_empty());
-                assert!(pairs.insert(roots[0].map(|s| s.file())));
-                for &p in &roots {
+        let plan = Plan::workspace().unwrap();
+        let classes = classes(&plan).unwrap();
+        let mut count = 0;
+        for c in classes {
+            let family = c.family;
+            for roots in c.groups.values() {
+                count += roots.len();
+                for &p in roots {
                     assert_eq!(p, family.canonical(p).0);
                     for (child, _) in super::super::children(super::super::layout(family, p)) {
                         if !child
@@ -331,6 +382,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), SELECTION.len());
+        assert!(count > 0);
     }
 }

@@ -196,8 +196,8 @@ impl Cache {
         for item in declared.split(',') {
             let (kind, raw) = item.split_once(':').unwrap_or(("", item));
             let pieces = material(raw)?;
-            if pieces.len() > 7 {
-                return Err("coverage is limited to seven pieces".into());
+            if pieces.len() > 10 {
+                return Err("coverage is limited to ten pieces".into());
             }
             let name = material_name(&pieces);
             match kind {
@@ -218,6 +218,18 @@ impl Cache {
             if keys.insert(key.clone()) {
                 println!("Including additional changed payload {key}");
             }
+        }
+        // A saved search cannot have attempted materials above its trace ceiling.
+        let limit = self
+            .tables
+            .keys()
+            .filter_map(|k| k.strip_prefix("w:"))
+            .map(|n| n.len() - 1)
+            .max()
+            .unwrap_or(0)
+            .max(7);
+        if keys.iter().any(|k| k.len() > limit + 3) {
+            return Err("change exceeds saved trace coverage, run a full benchmark".into());
         }
         Ok(keys)
     }

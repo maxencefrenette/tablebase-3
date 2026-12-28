@@ -260,6 +260,36 @@ impl Family {
         };
         Some(Self { mobile, opposed })
     }
+    fn normalize(
+        self,
+        board: &Board,
+        extra: shakmaty::Bitboard,
+    ) -> Option<([Square; 2], usize, shakmaty::Color)> {
+        let side = if self.opposed {
+            let white = (board.white() & extra).single_square()?;
+            if board.role_at(white)? == self.mobile[0] {
+                White
+            } else {
+                Black
+            }
+        } else if (board.pawns() & board.white()).any() {
+            White
+        } else {
+            Black
+        };
+        let normalize = |s: Square| if side == White { s } else { s.flip_vertical() };
+        let pair = if self.opposed {
+            [side, !side]
+                .map(|c| normalize((board.by_color(c) & board.pawns()).single_square().unwrap()))
+        } else {
+            [
+                normalize(board.pawns().first()?),
+                normalize(board.pawns().last()?),
+            ]
+        };
+        let (pair, xor) = self.canonical(pair);
+        Some((pair, xor, side))
+    }
     pub fn pawns(self) -> [shakmaty::Piece; 2] {
         [
             Pawn.of(White),
@@ -291,11 +321,39 @@ impl Family {
     }
 }
 
+/// Map a six-piece board to the same material and pawn squares as probing.
+pub fn placement(board: &Board) -> Option<(Material<4>, [Square; 2])> {
+    if board.occupied().count() != 6 || board.kings().count() != 2 || board.pawns().count() != 2 {
+        return None;
+    }
+    let mut squares = (board.occupied() ^ board.kings()).into_iter();
+    let m = Material::new(std::array::from_fn(|_| {
+        board.piece_at(squares.next().unwrap()).unwrap()
+    }));
+    let family = Family::new(m)?;
+    let (p, ..) = family.normalize(board, board.occupied() ^ board.kings() ^ board.pawns())?;
+    Some((m, p))
+}
+
 pub fn id([a, b]: [Square; 2]) -> usize {
     a.to_usize() * 64 + b.to_usize()
 }
 
 const DIRECTORY: usize = 4097 * 4;
+
+/// Nonempty payloads indexed by canonical pawn squares. The first entry
+/// on each file pair includes its shared compression model.
+pub fn segments(data: &[u8]) -> impl Iterator<Item = ([Square; 2], &[u8])> {
+    (0..4096).filter_map(move |i| {
+        let bytes = data.get(word(data, i * 4)?..word(data, i * 4 + 4)?)?;
+        (!bytes.is_empty()).then(|| {
+            (
+                [Square::new(i as u32 / 64), Square::new(i as u32 % 64)],
+                bytes,
+            )
+        })
+    })
+}
 
 /// Number of nonempty pawn placements in a validated WDL or DTZ payload.
 pub fn placement_count(data: &[u8]) -> io::Result<usize> {
@@ -478,29 +536,7 @@ impl Table {
 
     fn locate<'a>(&self, data: &'a [u8], board: &Board, turn: Color) -> Option<(&'a [u8], u64)> {
         let extra = board.occupied() ^ board.kings() ^ board.pawns();
-        let mut side = if self.family.opposed {
-            let white = (board.white() & extra).single_square()?;
-            if board.role_at(white)? == self.family.mobile[0] {
-                White
-            } else {
-                Black
-            }
-        } else if (board.pawns() & board.white()).any() {
-            White
-        } else {
-            Black
-        };
-        let normalize = |s: Square| if side == White { s } else { s.flip_vertical() };
-        let pair = if self.family.opposed {
-            [side, !side]
-                .map(|c| normalize((board.by_color(c) & board.pawns()).single_square().unwrap()))
-        } else {
-            [
-                normalize(board.pawns().first()?),
-                normalize(board.pawns().last()?),
-            ]
-        };
-        let (pair, xor) = self.family.canonical(pair);
+        let (pair, xor, mut side) = self.family.normalize(board, extra)?;
         let key = id(pair);
         let start = word(data, key * 4)?;
         let end = word(data, key * 4 + 4)?;

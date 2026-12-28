@@ -505,7 +505,7 @@ mod tests {
                 .into_iter()
                 .find(|m| m.name() == name)
                 .unwrap();
-            let records = Encoding::select(mat)
+            let records = Encoding::select(mat, true)
                 .encode(mat, &values, &[0; 128])
                 .unwrap();
             let payload = &records[format::records(&records).nth(1).unwrap().unwrap().payload];

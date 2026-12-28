@@ -190,7 +190,7 @@ mod tests {
             [8236, -6671, -3291]
         );
         assert!(matches!(
-            crate::compression::Encoding::select(mat),
+            crate::compression::Encoding::select(mat, true),
             crate::compression::Encoding::Nnue
         ));
     }

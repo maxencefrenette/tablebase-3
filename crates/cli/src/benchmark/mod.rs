@@ -300,8 +300,8 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         return Err("promotion filters require --table".into());
     }
     let target = settings.filter.as_deref().map(material).transpose()?;
-    if target.as_ref().is_some_and(|p| p.len() > 7) {
-        return Err("material exceeds the seven-piece benchmark limit".into());
+    if target.as_ref().is_some_and(|p| p.len() > 10) {
+        return Err("material exceeds the ten-piece benchmark limit".into());
     }
     let (source, positions) = if let Some(name) = replay {
         let c = Cache::load(name)?;
@@ -468,7 +468,11 @@ pub fn run(args: &[String], path: &Path) -> Result<()> {
         jobs.min(work.len())
     );
     let mode = if trace { Mode::Trace } else { Mode::Native };
-    let limit = if mode == Mode::Native { cardinality } else { 7 };
+    let limit = if mode == Mode::Native {
+        cardinality
+    } else {
+        cardinality.max(7)
+    };
     println!(
         "Candidate {} ({cardinality} pieces) | baseline tables {control} | probe limit {limit}",
         table.display()

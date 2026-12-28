@@ -157,3 +157,13 @@ index bc0ee0a0..336b77f2 100644
        else if (token == "isready")    sync_cout << "readyok" << sync_endl;
 
        // Additional custom non-UCI commands, mainly for debugging.
+diff --git a/ucioption.cpp b/ucioption.cpp
+--- a/ucioption.cpp
++++ b/ucioption.cpp
+@@ -79,5 +79,5 @@
+   o["SyzygyProbeDepth"]      << Option(1, 1, 100);
+   o["Syzygy50MoveRule"]      << Option(true);
+-  o["SyzygyProbeLimit"]      << Option(7, 0, 7);
++  o["SyzygyProbeLimit"]      << Option(7, 0, 10);
+   o["Use NNUE"]              << Option(true, on_use_NNUE);
+   o["EvalFile"]              << Option(EvalFileDefaultName, on_eval_file);

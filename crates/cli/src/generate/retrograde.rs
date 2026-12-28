@@ -398,7 +398,7 @@ mod tests {
             Material::new([Queen.of(White), Rook.of(Black)]),
             Material::new([Bishop.of(White); 2]),
         ] {
-            let policy = Policy::for_material(mat);
+            let policy = Policy::for_material(mat, true);
             let (data, resets) = solve(mat, &base, &[], policy.pawn_rule);
             let build = |encoding: Encoding| {
                 let mut records = base.records().to_vec();

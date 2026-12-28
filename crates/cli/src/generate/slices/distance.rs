@@ -3,8 +3,8 @@
 //! reset the clock and need only the child's WDL. Bishop color cannot
 //! change until a capture, so each color can be budgeted independently.
 
-use super::{Fixed, Slice, codec, solve::ROWS};
-use shakmaty::{Color::*, Role::*, Square::*};
+use super::{Slice, codec, solve::ROWS};
+
 use std::io;
 
 pub(super) struct Distances {
@@ -13,23 +13,11 @@ pub(super) struct Distances {
 }
 
 impl Distances {
-    pub fn selected(f: Fixed) -> Option<Self> {
-        if f.mobile != [Rook, Bishop] || f.pieces != [Pawn.of(White), Pawn.of(Black)] {
-            return None;
-        }
-        // Long conversions cluster around blocked pawns and rook pawns.
-        // A bishop on its own pawn's color can defend a blockade from afar.
-        // Coordinates are canonical.
-        let dark = match f.squares {
-            [A3, A4] | [A4, A5] | [C4, C5] => f.squares[1].is_dark(),
-            [B2, A6] | [B3, A5] | [B5, B7] | [A4, B6] | [B3, B4] | [A2, A3] => true,
-            [A5, A6] | [B2, A5] | [A3, A5] | [B6, B7] => false,
-            _ => return None,
-        };
-        Some(Self {
+    pub fn new(dark: bool) -> Self {
+        Self {
             dark,
             plies: vec![0; 64 * ROWS],
-        })
+        }
     }
 
     // Each position becomes decisive at most once per extreme game. A

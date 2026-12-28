@@ -91,7 +91,15 @@ impl Engine {
         if (engine.cardinality != 0) != table.is_some() {
             return Err("failed to activate the tablebase in Stockfish".into());
         }
-        if !matches!(mode, Mode::Native | Mode::Queries) && engine.cardinality != 7 {
+        if engine.cardinality > 7 {
+            engine.send(&format!(
+                "setoption name SyzygyProbeLimit value {}",
+                engine.cardinality
+            ))?;
+            engine.send("isready")?;
+            engine.until("readyok")?;
+        }
+        if !matches!(mode, Mode::Native | Mode::Queries) && engine.cardinality < 7 {
             return Err(
                 "rebuild Stockfish with mise run stockfish for seven-piece benchmark probes".into(),
             );

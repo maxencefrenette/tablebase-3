@@ -32,13 +32,16 @@ impl Target {
             [a, b, c] => Ok(Self::Triple(Material::new([*a, *b, *c]))),
             [a, b, c, d] => {
                 let m = Material::new([*a, *b, *c, *d]);
-                if slices::selected(m) {
+                if tablebase_probe::compression::slices::Family::new(m).is_some() {
                     Ok(Self::Quad(m))
                 } else {
-                    Err("this six-piece class has no generation policy")
+                    Err("use regions in config.yaml and generate --max-men 6 for this material")
                 }
             }
-            _ => Err("only tables through six pieces are supported"),
+            _ if extras.len() <= 8 => {
+                Err("use regions in config.yaml and generate --max-men N for sparse classes")
+            }
+            _ => Err("at most ten pieces are supported"),
         }
     }
 
@@ -108,8 +111,13 @@ impl Target {
                 }
                 Err(io::Error::other("missing generated slider"))
             }
-            Self::Pair(m) => encode(m, tb, codec),
-            Self::Triple(m) => encode(m, tb, codec),
+            Self::Pair(m) => encode(m, tb, codec, true),
+            Self::Triple(m) => encode(
+                m,
+                tb,
+                codec,
+                crate::config::Plan::workspace()?.distances(&m.name()),
+            ),
             Self::Quad(m) => {
                 if codec != Codec::Auto {
                     return Err(io::Error::other("this class uses a dedicated format"));
@@ -240,15 +248,20 @@ impl Target {
     }
 }
 
-fn encode<const N: usize>(mat: Material<N>, tb: &Tablebase, codec: Codec<'_>) -> io::Result<Vec<u8>>
+pub(super) fn encode<const N: usize>(
+    mat: Material<N>,
+    tb: &Tablebase,
+    codec: Codec<'_>,
+    dtz: bool,
+) -> io::Result<Vec<u8>>
 where
     Material<N>: Indexed<N>,
 {
     let encoder = match codec {
-        Codec::Auto => Encoding::select(mat),
+        Codec::Auto => Encoding::select(mat, dtz),
         Codec::Model(_) => Encoding::Nnue,
         Codec::Dense => Encoding::Dense,
-        Codec::Packets => Encoding::Packets(Policy::for_material(mat)),
+        Codec::Packets => Encoding::Packets(Policy::for_material(mat, dtz)),
     };
     let (data, resets) = solve(mat, tb, &[], encoder.pawn_rule());
     check(&data, mat, tb, &[]);

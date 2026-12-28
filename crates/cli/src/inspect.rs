@@ -29,6 +29,8 @@ impl Size {
                 "partial {}/{} placements",
                 self.placements[0], self.placements[1]
             )
+        } else if self.codec == Some(Kind::Sparse) {
+            format!("partial {} WDL", self.wdl / 8)
         } else if self.codec.is_none() {
             "rule".into()
         } else if self.dtz > 0 || self.codec == Some(Kind::Dense) {
@@ -58,6 +60,12 @@ fn read(path: &Path) -> Result<(Sizes, usize)> {
     for stream in tb.streams() {
         for r in format::records(stream) {
             let r = r?;
+            if r.kind == Kind::Sparse {
+                keys.insert(
+                    r.key,
+                    material_name(&tablebase_probe::sparse::pieces(r.key)?),
+                );
+            }
             let name = keys.get(&r.key).ok_or("unknown archive key")?;
             let row = sizes.get_mut(name).ok_or("unexpected material")?;
             let n = r.payload.len();
@@ -159,6 +167,8 @@ Partial coverage counts canonical pawn placements with WDL / DTZ data.";
             bytes as i64 - *b as i64
         ))
     );
-    println!("Dense WDL bytes include DTZ. Partial counts are WDL/DTZ pawn placements.");
+    println!(
+        "Dense WDL bytes include DTZ. Slices count WDL/DTZ pawn placements. Sparse counts proven positions."
+    );
     Ok(())
 }

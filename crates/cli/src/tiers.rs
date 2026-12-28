@@ -1,13 +1,13 @@
 //! Each class defaults to one layer with its full dependency closure.
 //! A five-piece outcome can be useful before its distance stream.
 use crate::{Result, workspace_root};
-use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     path::{Path, PathBuf},
 };
 use tablebase_3::Target;
+use tablebase_3::config::Plan;
 use tablebase_probe::{
     Tablebase,
     format::{self, LAYERS, Writer},
@@ -23,28 +23,24 @@ pub fn path(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(LAYERS[i]))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields, default)]
-struct Tier {
-    pieces: Vec<usize>,
-    classes: Vec<String>,
-    wdl: Vec<String>,
-    dtz: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Plan {
-    move_dependencies_forward: bool,
-    small: Tier,
-    medium: Tier,
-    large: Tier,
-}
-
 fn classes(tb: &Tablebase) -> Result<BTreeMap<usize, Target>> {
     // The bare kings, lone minor and single pawn classes have no disk record.
     let mut classes = BTreeMap::new();
+    let mut sparse = std::collections::BTreeSet::new();
+    for stream in tb.streams() {
+        for r in format::records(stream) {
+            let r = r?;
+            if r.kind == format::Kind::Sparse {
+                sparse.insert(tablebase_probe::material_name(
+                    &tablebase_probe::sparse::pieces(r.key)?,
+                ));
+            }
+        }
+    }
     for pieces in tb.material_classes() {
+        if sparse.contains(&tablebase_probe::material_name(&pieces)) {
+            continue;
+        }
         if pieces.len() <= 3
             && !pieces
                 .iter()
@@ -58,7 +54,14 @@ fn classes(tb: &Tablebase) -> Result<BTreeMap<usize, Target>> {
     Ok(classes)
 }
 
-impl Plan {
+trait Allocation {
+    fn allocation(&self, classes: &BTreeMap<usize, Target>) -> Result<BTreeMap<usize, usize>>;
+    fn overrides(
+        &self,
+        allocation: &BTreeMap<usize, usize>,
+    ) -> Result<BTreeMap<(usize, bool), usize>>;
+}
+impl Allocation for Plan {
     fn allocation(&self, classes: &BTreeMap<usize, Target>) -> Result<BTreeMap<usize, usize>> {
         let mut defaults = BTreeMap::new();
         let mut explicit = BTreeMap::new();
@@ -67,14 +70,14 @@ impl Plan {
             .enumerate()
         {
             for &count in &tier.pieces {
-                if !(3..=6).contains(&count) {
+                if !(3..=10).contains(&count) {
                     return Err(format!("unsupported piece count {count}").into());
                 }
                 if defaults.insert(count, i).is_some() {
                     return Err(format!("{count} pieces listed more than once").into());
                 }
             }
-            for name in &tier.classes {
+            for name in tier.classes.iter().chain(tier.slices.keys()) {
                 let target = Target::from_pieces(&crate::positions::material(name)?)?;
                 if !classes.contains_key(&target.key()) {
                     return Err(format!("{name} is missing from the input archive").into());
@@ -151,8 +154,8 @@ impl Plan {
                         .get(&key)
                         .ok_or_else(|| format!("{name} is missing from the input archive"))?;
                     if distance {
-                        if i <= full {
-                            return Err(format!("place {name} DTZ after the class").into());
+                        if i < full {
+                            return Err(format!("place {name} DTZ with or after the class").into());
                         }
                     } else {
                         if i >= full {
@@ -184,6 +187,7 @@ impl Plan {
 }
 
 fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
+    plan.check_slices(tb)?;
     let classes = classes(tb)?;
     let allocation = plan.allocation(&classes)?;
     let mut overrides = plan.overrides(&allocation)?;
@@ -193,6 +197,16 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
     for data in tb.streams() {
         for record in format::records(data) {
             let r = record?;
+            if r.kind == format::Kind::Sparse {
+                let name = tablebase_probe::material_name(&tablebase_probe::sparse::pieces(r.key)?);
+                let layer = plan
+                    .tiers()
+                    .iter()
+                    .position(|t| t.regions.contains_key(&name))
+                    .ok_or_else(|| format!("missing region allocation for {name}"))?;
+                sections[layer].insert(((5, 0, r.key), false), &data[r.whole]);
+                continue;
+            }
             let order = match classes[&r.key] {
                 Target::Slider(m) => (1, 0, !m.key()),
                 Target::Pair(m) => (2, m.pawns(), m.key()),
@@ -245,18 +259,23 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
 
 /// Solvers can still stream a single ordinary archive. It is a temporary
 /// intermediate, never another installed copy of the three tiers.
-pub fn rebuild(dir: &Path, solve: impl FnOnce(&Path, &Path) -> Result<()>) -> Result<()> {
+pub fn rebuild(
+    dir: &Path,
+    plan: &Plan,
+    solve: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let stage = dir.join(format!(".solve-{}", std::process::id()));
     fs::create_dir(&stage)?;
     let archive = stage.join("solved.wdl");
-    let result = solve(&stage, &archive)
-        .and_then(|_| pack(&archive, dir, &workspace_root().join("tiers.yaml")));
+    let result = solve(&stage, &archive).and_then(|_| pack_plan(&archive, dir, plan));
     fs::remove_dir_all(stage)?;
     result
 }
 
 pub fn pack(input: &Path, dir: &Path, config: &Path) -> Result<()> {
-    let plan = serde_yaml_ng::from_slice(&fs::read(config)?)?;
+    pack_plan(input, dir, &Plan::load(config)?)
+}
+fn pack_plan(input: &Path, dir: &Path, plan: &Plan) -> Result<()> {
     let tb = Tablebase::load(input)?;
     fs::create_dir_all(dir)?;
     // One publisher per installation. Keep hard links for rollback if
@@ -264,7 +283,7 @@ pub fn pack(input: &Path, dir: &Path, config: &Path) -> Result<()> {
     let stage = dir.join(".pack");
     fs::create_dir(&stage)?;
     let result = (|| -> Result<()> {
-        write(&tb, &stage, &plan)?;
+        write(&tb, &stage, plan)?;
         let backup = stage.join("before");
         fs::create_dir(&backup)?;
         for name in LAYERS {
@@ -293,18 +312,18 @@ pub fn pack(input: &Path, dir: &Path, config: &Path) -> Result<()> {
 
 pub fn run(args: &[String], default: &Path, dir: &Path) -> Result<()> {
     let help = format!(
-        "Usage: tablebase-3 generate --tiers [--tables FILE] [--plan FILE] [--out DIR]
+        "Usage: tablebase-3 generate --tiers [--tables FILE] [--config FILE] [--out DIR]
 Partition the active archive into nested layers without solving positions.
-Default plan: tiers.yaml. Each tier lists piece counts and optional classes.
+Default plan: config.yaml. Each tier lists piece counts and optional classes.
 Named classes override piece counts. Set move_dependencies_forward to false
 to reject missing prerequisites in earlier tiers. For five-piece classes,
-wdl lists outcomes to load earlier and dtz lists distances to load later.
+wdl lists outcomes to load earlier and dtz lists the distances included at that tier.
 The combined limit is {} GB.",
         format::LIMIT_GB
     );
     let mut input = default;
     let mut output = dir;
-    let mut plan = workspace_root().join("tiers.yaml");
+    let mut plan = workspace_root().join("config.yaml");
     if matches!(args,[a] if a=="--help"||a=="-h") {
         println!("{help}");
         return Ok(());
@@ -316,7 +335,7 @@ The combined limit is {} GB.",
         match flag.as_str() {
             "--tables" => input = Path::new(value),
             "--out" => output = Path::new(value),
-            "--plan" => plan = value.into(),
+            "--config" | "--plan" => plan = value.into(),
             _ => return Err(help.into()),
         }
     }

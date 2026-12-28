@@ -598,7 +598,7 @@ pub(in crate::compression) fn rows<const N: usize>(
 where
     Material<N>: Indexed<N>,
 {
-    let policy = Policy::for_material(mat);
+    let policy = Policy::for_material(mat, true);
     let budget = policy.dtz_tile_budget.ok_or_else(invalid)?;
     let payload = super::rows::encode((0..data.len() / SIDE).map(|i| {
         let flags = TRANSPOSE | CAPTURES | LOSS_FIRST;

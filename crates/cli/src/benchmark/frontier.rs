@@ -180,6 +180,17 @@ fn matches(
 fn logfile(name: &str) -> Result<PathBuf> {
     Ok(cache::path(name)?.with_extension("frontier.jsonl"))
 }
+pub(super) fn large_games(name: &str) -> Result<std::collections::BTreeMap<usize, Game>> {
+    let (_, rows) = load(BufReader::new(File::open(logfile(name)?)?))?;
+    Ok(rows
+        .into_iter()
+        .flat_map(|o| {
+            let [_, _, large] = o.games;
+            large
+        })
+        .enumerate()
+        .collect())
+}
 fn start(g: &Game) -> Option<&str> {
     g.history.split_once(" moves").map(|(fen, _)| fen)
 }

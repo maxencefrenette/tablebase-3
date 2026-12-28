@@ -15,6 +15,27 @@ pub(crate) fn code(p: Piece) -> usize {
     2 * (p.role as usize - 1) + usize::from(p.color == Black)
 }
 
+/// Prefer the more numerous side. With equal counts, the lowest
+/// unmatched role is white (the dense file's historical orientation).
+#[inline]
+pub(crate) fn reversed(pieces: &[Piece]) -> bool {
+    let n = pieces.len();
+    if n == 2 {
+        return pieces.iter().min_by_key(|&&p| code(p)).unwrap().color == Black;
+    }
+    let black = pieces.iter().filter(|p| p.color == Black).count();
+    if 2 * black != n {
+        return 2 * black > n;
+    }
+    for role in ROLES {
+        let count = |color| pieces.iter().filter(|&&p| p == role.of(color)).count();
+        let (a, b) = (count(White), count(Black));
+        if a != b {
+            return a < b;
+        }
+    }
+    false
+}
 impl<const N: usize> Material<N> {
     pub const IDS: usize = 10usize.pow(N as u32);
     /// Non-kings in the same order as the squares in each index plane.
@@ -29,30 +50,10 @@ impl<const N: usize> Material<N> {
         pieces
     }
 
-    /// Prefer the more numerous side. With equal counts, the lowest
-    /// unmatched role is white (the dense file's historical orientation).
-    #[inline]
-    pub(crate) fn reversed(pieces: &[Piece; N]) -> bool {
-        if N == 2 {
-            return pieces.iter().min_by_key(|&&p| code(p)).unwrap().color == Black;
-        }
-        let black = pieces.iter().filter(|p| p.color == Black).count();
-        if 2 * black != N {
-            return 2 * black > N;
-        }
-        for role in ROLES {
-            let count = |color| pieces.iter().filter(|&&p| p == role.of(color)).count();
-            let (a, b) = (count(White), count(Black));
-            if a != b {
-                return a < b;
-            }
-        }
-        false
-    }
     /// Normalize colors and sort the non-kings. Both kings are implicit.
     pub fn new(mut pieces: [Piece; N]) -> Self {
         assert!(pieces.iter().all(|p| p.role != King), "kings are implicit");
-        if Self::reversed(&pieces) {
+        if reversed(&pieces) {
             for p in &mut pieces {
                 p.color = !p.color;
             }
@@ -85,7 +86,7 @@ impl<const N: usize> Material<N> {
             out: &mut Vec<Material<N>>,
         ) {
             if i == N {
-                if !Material::reversed(pieces) {
+                if !reversed(pieces) {
                     out.push(Material(*pieces))
                 }
                 return;
@@ -104,29 +105,29 @@ impl<const N: usize> Material<N> {
 
 // Coverage uses counts instead of the dense file's orientation, so names
 // also work for positions outside the current archive.
-pub(crate) fn key(a: u32, b: u32, na: u32, nb: u32) -> u32 {
+pub(crate) fn key(a: u64, b: u64, na: u32, nb: u32) -> u64 {
     let (a, b) = if (na, a) >= (nb, b) { (a, b) } else { (b, a) };
-    a << 15 | b
+    a << 20 | b
 }
 
-pub(crate) fn name(key: u32) -> String {
-    let side = |n: u32| {
+pub(crate) fn name(key: u64) -> String {
+    let side = |n: u64| {
         let mut s = String::from("K");
         for (i, c) in b"PNBRQ".iter().map(|&b| b as char).enumerate().rev() {
-            s.extend(std::iter::repeat_n(c, ((n >> (3 * i)) & 7) as usize));
+            s.extend(std::iter::repeat_n(c, ((n >> (4 * i)) & 15) as usize));
         }
         s
     };
-    format!("{}v{}", side(key >> 15), side(key & 32767))
+    format!("{}v{}", side(key >> 20), side(key & 1048575))
 }
 
-/// Normalize color and piece ordering for benchmark keys (up to seven men).
+/// Normalize color and piece ordering for benchmark keys (up to ten men).
 pub fn material_name(pieces: &[Piece]) -> String {
     let side = |color| {
         pieces
             .iter()
             .filter(|p| p.color == color && p.role != Role::King)
-            .map(|p| 1u32 << (3 * (p.role as u32 - 1)))
+            .map(|p| 1u64 << (4 * (p.role as u32 - 1)))
             .sum()
     };
     let count = |color| pieces.iter().filter(|p| p.color == color).count() as u32;

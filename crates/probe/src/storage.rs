@@ -107,6 +107,7 @@ pub struct Tablebase {
     source: Source,
     joined: OnceLock<Vec<u8>>,
     tables: Vec<Option<Table>>,
+    pub(crate) sparse: std::collections::BTreeMap<usize, Range<usize>>,
     max: usize,
     masks: Mutex<packets::Cache>,
     distances: Mutex<packets::dtz::Cache>,
@@ -215,6 +216,7 @@ impl Tablebase {
         let mut tables: Vec<Option<Table>> = (0..format::first_key(4)).map(|_| None).collect();
         let pairs = Material::<2>::classes();
         let triples = Material::<3>::classes();
+        let mut sparse = std::collections::BTreeMap::new();
         let mut max = 3;
         for record in source.chunks().flat_map(|(offset, data)| {
             format::records(data).map(move |r| {
@@ -234,6 +236,20 @@ impl Tablebase {
             let pos = range.start;
             let len = range.len();
             let payload = source.bytes(&range);
+            if kind == Sparse {
+                let men = crate::sparse::pieces(key)?.len();
+                crate::sparse::validate(payload, men)?;
+                if tables.get(key).is_some_and(Option::is_some)
+                    || sparse.insert(key, range).is_some()
+                {
+                    return Err(invalid());
+                }
+                max = max.max(men);
+                continue;
+            }
+            if sparse.contains_key(&key) {
+                return Err(invalid());
+            }
             if key >= tables.len() && kind == Slices && key < format::first_key(5) {
                 tables.resize_with(key + 1, || None);
             }
@@ -350,6 +366,7 @@ impl Tablebase {
             source,
             joined: OnceLock::new(),
             tables,
+            sparse,
             max,
             masks: Mutex::new(packets::Cache::new()),
             distances: Mutex::default(),
@@ -363,6 +380,9 @@ impl Tablebase {
     /// For partial classes, coverage may depend on the position and turn.
     /// None denotes a missing class. WDL-only classes return Some(false).
     pub fn has_dtz(&self, key: usize) -> Option<bool> {
+        if self.sparse.contains_key(&key) {
+            return Some(false);
+        }
         let table = self.tables.get(key)?.as_ref()?;
         Some(match &table.repr {
             Representation::Draw | Representation::Dense(_) => true,
@@ -381,10 +401,22 @@ impl Tablebase {
             .iter()
             .flatten()
             .map(|t| t.pieces.clone())
+            .chain(
+                self.sparse
+                    .keys()
+                    .map(|&k| crate::sparse::pieces(k).unwrap()),
+            )
             .collect()
     }
     /// Expose per-class payloads to benchmark coverage and change detection.
     pub fn visit_payloads(&self, mut visit: impl FnMut(&str, &[u8], Option<&[u8]>)) {
+        for (&k, r) in &self.sparse {
+            visit(
+                &crate::material_name(&crate::sparse::pieces(k).unwrap()),
+                self.bytes(r),
+                None,
+            );
+        }
         for t in self.tables.iter().flatten() {
             let expanded;
             let (w, d): (&[u8], Option<&[u8]>) = match &t.repr {
@@ -453,6 +485,13 @@ impl Tablebase {
     }
 
     pub(crate) fn lookup(&self, board: &Board, turn: Color) -> Option<Wdl> {
+        if !self.sparse.is_empty()
+            && board.occupied().count() >= 6
+            && let Some((key, index)) = crate::sparse::address(board, turn)
+            && let Some(range) = self.sparse.get(&key)
+        {
+            return crate::sparse::lookup(self.bytes(range), index);
+        }
         if board.occupied().count() == 6 {
             let key = packets::slices::material(board)?;
             let t = self.tables.get(key)?.as_ref()?;

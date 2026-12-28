@@ -48,6 +48,7 @@ pub enum Kind {
     Rows = 7,
     ZstdRows = 8,
     Nnue = 9,
+    Sparse = 10,
 }
 
 impl TryFrom<u32> for Kind {
@@ -63,12 +64,13 @@ impl TryFrom<u32> for Kind {
             7 => Ok(Self::Rows),
             8 => Ok(Self::ZstdRows),
             9 => Ok(Self::Nnue),
+            10 => Ok(Self::Sparse),
             _ => Err(invalid()),
         }
     }
 }
 
-pub(crate) const fn first_key(extras: usize) -> usize {
+pub const fn first_key(extras: usize) -> usize {
     (10usize.pow(extras as u32) - 1) / 9
 }
 const HEADER: usize = 12;

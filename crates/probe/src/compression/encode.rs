@@ -8,17 +8,6 @@ use std::io;
 /// 2*n+1 for loss in n. Illegal slots are free for the codec to fill.
 pub const ILLEGAL: u8 = 255;
 
-// Reserve distances for all classes that reach the 100-ply horizon,
-// frequent endings and difficult conversions. All other classes retain WDL.
-// KQQvKQ needs a way out of repeated checks after both sides promote.
-const DTZ: &[&str] = &[
-    "KBBvKB", "KBBvKN", "KBBvKP", "KBBvKQ", "KBBvKR", "KBNvKB", "KBNvKN", "KBNvKQ", "KBNvKR",
-    "KBPvKB", "KBPvKN", "KBPvKP", "KBPvKR", "KNNvKB", "KNNvKN", "KNNvKP", "KNNvKQ", "KNNvKR",
-    "KNPvKB", "KNPvKN", "KNPvKP", "KNPvKR", "KPPvKB", "KPPvKN", "KPPvKP", "KPPvKQ", "KPPvKR",
-    "KQBvKQ", "KQNvKQ", "KQPvKP", "KQPvKQ", "KQQvKQ", "KQRvKQ", "KQRvKR", "KRBvKB", "KRBvKN",
-    "KRBvKQ", "KRBvKR", "KRNvKQ", "KRNvKR", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
-];
-
 /// The format is selected before solving, since omitted wins require
 /// tracking which pawn advances achieve the final outcome.
 #[derive(Clone, Copy)]
@@ -63,10 +52,12 @@ impl Encoding {
         Ok(out)
     }
 
-    pub fn select<const N: usize>(mat: Material<N>) -> Self {
+    pub fn select<const N: usize>(mat: Material<N>, dtz: bool) -> Self {
         // Small classes fit in memory. Override individual materials here.
         if N <= 2 {
             Self::Dense
+        } else if !dtz {
+            Self::Packets(Policy::for_material(mat, false))
         } else if mat.name() == "KQPvKQ" {
             Self::Nnue
         } else if matches!(
@@ -77,7 +68,7 @@ impl Encoding {
             // and rook endings where the lookup avoids repeated decoding.
             Self::Rows
         } else {
-            Self::Packets(Policy::for_material(mat))
+            Self::Packets(Policy::for_material(mat, true))
         }
     }
     pub fn pawn_rule(self) -> bool {
@@ -95,8 +86,7 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn for_material<const N: usize>(mat: Material<N>) -> Self {
-        let dtz = N <= 2 || DTZ.contains(&mat.name().as_str());
+    pub fn for_material<const N: usize>(mat: Material<N>, dtz: bool) -> Self {
         let bare = mat.pieces().iter().all(|p| p.color == White);
         // Keep rook endings in a single lookup. In minor-piece endings a
         // pawn advance can replace a stored win with a loss-mask lookup.
@@ -151,18 +141,15 @@ mod tests {
     #[test]
     fn class_overrides() {
         let classes = Material::<3>::classes();
-        let policy =
-            |name: &str| Policy::for_material(*classes.iter().find(|m| m.name() == name).unwrap());
-        assert_eq!(
-            classes
-                .iter()
-                .filter(|&&m| Policy::for_material(m).dtz_tile_budget.is_some())
-                .count(),
-            DTZ.len()
-        );
+        let policy = |name: &str| {
+            Policy::for_material(
+                *classes.iter().find(|m| m.name() == name).unwrap(),
+                name != "KQQQvK",
+            )
+        };
         let mut direct: Vec<_> = classes
             .iter()
-            .filter(|&&m| matches!(Encoding::select(m), Encoding::Rows))
+            .filter(|&&m| matches!(Encoding::select(m, true), Encoding::Rows))
             .map(|m| m.name())
             .collect();
         direct.sort_unstable();

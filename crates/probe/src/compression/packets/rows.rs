@@ -303,7 +303,9 @@ mod tests {
         // One formation is enough to exercise both turns, including the
         // transition between bit 63 and bit 0 of successive rows.
         let data: Vec<_> = (0..2 * SIDE).map(|i| (i % 3) as u8).collect();
-        let records = Encoding::select(mat).encode(mat, &data, &[0; 128]).unwrap();
+        let records = Encoding::select(mat, true)
+            .encode(mat, &data, &[0; 128])
+            .unwrap();
         let mut reader = format::records(&records);
         let wdl = reader.next().unwrap().unwrap();
         assert_eq!(wdl.kind, Kind::ZstdRows);

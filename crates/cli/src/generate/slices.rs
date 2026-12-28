@@ -1,6 +1,6 @@
 mod plan;
-pub use plan::generate_six;
-pub(crate) use plan::{record, selected};
+pub(super) use plan::append;
+pub(crate) use plan::record;
 mod check;
 mod distance;
 use distance::Distances;
@@ -44,6 +44,7 @@ fn generate(
     oracle: &mut Oracle,
     fixed: Fixed,
     prior: &Map,
+    dark: Option<bool>,
 ) -> (Slice, Option<Distances>) {
     let mut pushes = Vec::new();
     for (j, to) in moves(fixed) {
@@ -72,7 +73,7 @@ fn generate(
             child,
         });
     }
-    let mut distances = Distances::selected(fixed);
+    let mut distances = dark.map(Distances::new);
     let (data, boundary) = solve(oracle, fixed, &pushes, distances.as_mut());
     check::sample(tb, fixed, prior, &data, &boundary);
     (data, distances)
@@ -150,7 +151,12 @@ struct Segment {
     dtz: Option<Vec<u8>>,
 }
 
-fn build(tb: &Tablebase, family: Family, roots: &[[Square; 2]]) -> io::Result<Vec<Segment>> {
+fn build(
+    tb: &Tablebase,
+    family: Family,
+    roots: &[[Square; 2]],
+    distances: &HashMap<[Square; 2], bool>,
+) -> io::Result<Vec<Segment>> {
     let mut staged = Vec::new();
     let mut prior = Map::new();
     let mut oracle = Oracle::new(tb);
@@ -163,7 +169,8 @@ fn build(tb: &Tablebase, family: Family, roots: &[[Square; 2]]) -> io::Result<Ve
     }
     for fixed in plan {
         let p = fixed.squares;
-        let (mut slice, distances) = generate(tb, &mut oracle, fixed, &prior);
+        let (mut slice, distances) =
+            generate(tb, &mut oracle, fixed, &prior, distances.get(&p).copied());
         for (child, s) in children(fixed) {
             let n = refs.get_mut(&(child, s)).unwrap();
             *n -= 1;

@@ -122,7 +122,7 @@ fn targeted(args: &[String], default: &Path, verify: bool) -> Result<()> {
         if base.file_name() != Some("large.wdl".as_ref()) {
             return Err("rebuild a class from large.wdl to keep the complete family".into());
         }
-        return tiers::rebuild(dir, |_, out| {
+        return tiers::rebuild(dir, &tablebase_3::config::Plan::workspace()?, |_, out| {
             Ok(target.generate(base, out, codec, format::LIMIT)?)
         });
     }
@@ -147,57 +147,76 @@ fn archive_budget(dir: &Path, path: &Path) -> std::io::Result<u64> {
 
 fn generate(args: &[String], dir: &Path) -> Result<()> {
     const HELP: &str =
-        "usage: tablebase-3 generate [--five | --six [--fresh]] [--jobs N] [--out DIR]
-       tablebase-3 generate --tiers [--tables FILE] [--plan FILE] [--out DIR]
+        "usage: tablebase-3 generate [--five | --six | --max-men 3..10] [--fresh] [--config FILE] [--base FILE] [--cache DIR] [--jobs N] [--out DIR]
+       tablebase-3 generate --tiers [--tables FILE] [--config FILE] [--out DIR]
 Generate through four pieces. --five rebuilds complete five-piece coverage
 with selected distances. --six builds all three tiers with partial six-piece
 coverage, reusing the five-piece base if available. Use --six --fresh to
 rebuild every tier after a compression change. --tiers redistributes existing
 records without solving. Each solver job can use around 2 GiB.
+--max-men N generates through N pieces. At 6–10 it uses the slices and regions
+in config.yaml. Each region specifies one square list per piece in material order.
+Keep regions small. The solver holds all combinations for a class in memory.
+Only proven WDL values are stored. See config.yaml for an example.
+--base supplies an existing five-piece or larger archive. Solved groups are
+cached in data/generation/ by default. --fresh bypasses this cache and the base.
 The default is up to four jobs. Use a release build.";
-    let mut options = args.to_vec();
     let mut output = dir.to_owned();
-    if let Some(i) = options.iter().position(|a| a == "--out") {
-        output = options.get(i + 1).ok_or(HELP)?.into();
-        options.drain(i..i + 2);
+    let mut config = workspace_root().join("config.yaml");
+    let mut cache = None;
+    let mut input = None;
+    let mut max_men = None;
+    let mut fresh = false;
+    let mut jobs = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{HELP}\n\n{TARGET_HELP}");
+                return Ok(());
+            }
+            "--out" => output = args.next().ok_or(HELP)?.into(),
+            "--config" => config = args.next().ok_or(HELP)?.into(),
+            "--cache" => cache = Some(std::path::PathBuf::from(args.next().ok_or(HELP)?)),
+            "--base" => input = Some(std::path::PathBuf::from(args.next().ok_or(HELP)?)),
+            "--jobs" => jobs = Some(args.next().ok_or(HELP)?.parse::<usize>()?),
+            "--fresh" => fresh = true,
+            "--five" if max_men.is_none() => max_men = Some(5),
+            "--six" if max_men.is_none() => max_men = Some(6),
+            "--max-men" if max_men.is_none() => {
+                max_men = Some(args.next().ok_or(HELP)?.parse::<usize>()?)
+            }
+            _ => return Err(HELP.into()),
+        }
     }
-    let fresh = if let Some(i) = options.iter().position(|a| a == "--fresh") {
-        options.remove(i);
-        if options.first().is_none_or(|a| a != "--six") {
-            return Err("--fresh requires --six".into());
-        }
-        true
-    } else {
-        false
-    };
-    let dir = &output;
-    let args = options.as_slice();
-    let jobs = match args {
-        [] => None,
-        [opt] if opt == "--help" || opt == "-h" => {
-            println!("{HELP}\n\n{TARGET_HELP}");
-            return Ok(());
-        }
-        [opt] if matches!(opt.as_str(), "--five" | "--six") => Some(
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(4),
-        ),
-        [opt, flag, n] if matches!(opt.as_str(), "--five" | "--six") && flag == "--jobs" => {
-            Some(n.parse()?)
-        }
-        _ => return Err(HELP.into()),
-    };
-    if jobs == Some(0) {
+    let max_men = max_men.unwrap_or(4);
+    if !(3..=10).contains(&max_men)
+        || (max_men < 6 && (fresh || input.is_some() || cache.is_some()))
+    {
+        return Err(HELP.into());
+    }
+    let jobs = jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    });
+    if jobs == 0 {
         return Err("jobs must be positive".into());
     }
+    let dir = &output;
     fs::create_dir_all(dir)?;
     let full = dir.join("large.wdl");
     let archive = dir.join("5man.wdl");
-    if args.first().is_some_and(|s| s == "--six") {
-        let jobs = jobs.unwrap();
-        return tiers::rebuild(dir, |stage, out| {
-            let base = if !fresh && full.is_file() {
+    if max_men >= 6 {
+        let cache = cache.unwrap_or_else(|| workspace_root().join("data/generation"));
+        if fresh && input.is_some() {
+            return Err("--fresh and --base conflict".into());
+        }
+        let plan = tablebase_3::config::Plan::load(&config)?;
+        return tiers::rebuild(dir, &plan, |stage, out| {
+            let base = if let Some(path) = input {
+                path
+            } else if !fresh && full.is_file() {
                 full
             } else if !fresh && archive.is_file() {
                 archive
@@ -205,20 +224,32 @@ The default is up to four jobs. Use a release build.";
                 let four = stage.join("4man.wdl");
                 let five = stage.join("5man.wdl");
                 tablebase_3::generate_four().save(&four)?;
-                tablebase_3::generate_five(&four, &five, jobs)?;
+                tablebase_3::generate_five(&four, &five, jobs, &plan)?;
                 five
             };
-            Ok(tablebase_3::generate_six(&base, out, jobs, format::LIMIT)?)
+            Ok(tablebase_3::generate_family(
+                &base, out, jobs, &plan, &cache, fresh, max_men,
+            )?)
         });
     }
     if dir.join("small.wdl").exists() {
         return Err("use --out DIR for standalone generation, or --six to build the family".into());
     }
+    if max_men == 3 {
+        return publish(&dir.join("3man.wdl"), |path| {
+            tablebase_3::generate().save(path)
+        });
+    }
     let base = dir.join("4man.wdl");
     publish(&base, |path| tablebase_3::generate_four().save(path))?;
-    if let Some(jobs) = jobs {
+    if max_men == 5 {
         publish(&archive, |path| {
-            tablebase_3::generate_five(&base, path, jobs)
+            tablebase_3::generate_five(
+                &base,
+                path,
+                jobs,
+                &tablebase_3::config::Plan::load(&config)?,
+            )
         })?;
     }
     Ok(())
@@ -252,7 +283,7 @@ fn main() -> Result<()> {
     const HELP: &str = "Usage: tablebase-3 <command> [options]
 
   prepare-book       Build the 12-piece Fishtest book
-  generate           Solve tables (--six) or partition existing data (--tiers)
+  generate           Solve tables (--max-men N) or partition existing data (--tiers)
   verify             Verify a stored class (--table NAME)
   probe              Look up WDL or DTZ for a FEN
   coverage-charts    Regenerate the README WDL coverage charts

@@ -1,8 +1,11 @@
 //! Generate classes in promotion dependency order, then encode each for its file.
 
+mod cache;
+mod family;
+mod regions;
 mod retrograde;
 mod slices;
-pub use slices::generate_six;
+pub use family::generate_family;
 mod sliders;
 mod target;
 pub use target::{Codec, Target};
@@ -57,6 +60,7 @@ fn generate_classes<const N: usize>(
     classes: &[Material<N>],
     tb: &Tablebase,
     jobs: usize,
+    plan: Option<&crate::config::Plan>,
     mut publish: impl FnMut(Vec<u8>) -> io::Result<()>,
 ) -> io::Result<()>
 where
@@ -74,7 +78,7 @@ where
                 promotions[m.id()] = zstd::bulk::decompress(&last[m.id()], n)?;
                 assert_eq!(promotions[m.id()].len(), n);
             }
-            let encoder = Encoding::select(mat);
+            let encoder = Encoding::select(mat, plan.is_none_or(|p| p.distances(&mat.name())));
             let (mut data, resets) = solve(mat, tb, &promotions, encoder.pawn_rule());
             check(&data, mat, tb, &promotions);
             drop(promotions);
@@ -110,7 +114,7 @@ where
 pub fn generate_four() -> Tablebase {
     let tb = sliders::sliders(true);
     let mut records = tb.records().to_vec();
-    generate_classes(&Material::<2>::classes(), &tb, 4, |section| {
+    generate_classes(&Material::<2>::classes(), &tb, 4, None, |section| {
         records.extend(section);
         Ok(())
     })
@@ -121,7 +125,12 @@ pub fn generate_four() -> Tablebase {
 /// Write the four-man base and all five-man material classes. Only
 /// the preceding pawn-count layer is needed as a promotion dependency.
 /// Keep that layer compressed in RAM and publish sections in a stable order.
-pub fn generate_five(base: &Path, path: &Path, jobs: usize) -> io::Result<()> {
+pub fn generate_five(
+    base: &Path,
+    path: &Path,
+    jobs: usize,
+    plan: &crate::config::Plan,
+) -> io::Result<()> {
     if jobs == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -137,15 +146,21 @@ pub fn generate_five(base: &Path, path: &Path, jobs: usize) -> io::Result<()> {
         .map_or(0, |f| f.len());
     let mut size =
         format::OVERHEAD as u64 + tb.records().len() as u64 + fs::metadata(base)?.len() + three;
-    generate_classes(&Material::<3>::classes(), &tb, jobs, |section| {
-        size += section.len() as u64;
-        if size > format::LIMIT {
-            return Err(io::Error::other(format!(
-                "generated tables exceed {} GB",
-                format::LIMIT_GB
-            )));
-        }
-        out.append(&section)
-    })?;
+    generate_classes(
+        &Material::<3>::classes(),
+        &tb,
+        jobs,
+        Some(plan),
+        |section| {
+            size += section.len() as u64;
+            if size > format::LIMIT {
+                return Err(io::Error::other(format!(
+                    "generated tables exceed {} GB",
+                    format::LIMIT_GB
+                )));
+            }
+            out.append(&section)
+        },
+    )?;
     out.finish()
 }

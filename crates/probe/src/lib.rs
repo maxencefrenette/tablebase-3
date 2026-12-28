@@ -1,4 +1,4 @@
-//! Two- through six-man chess tablebases without castling or move counters.
+//! Two- through ten-man chess tablebases without castling or move counters.
 use shakmaty::{
     Board, Chess, Color,
     Color::{Black, White},
@@ -15,6 +15,7 @@ pub mod format;
 pub mod index;
 pub mod material;
 pub mod rules;
+pub mod sparse;
 mod storage;
 use rules::probe_kpk;
 pub use storage::Tablebase;

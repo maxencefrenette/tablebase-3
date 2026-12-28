@@ -1,12 +1,16 @@
 //! Post-game diagnostics only. Never feed probe results into adjudication.
+mod allocation;
 use super::{Cache, Game, LOG_HEADER, Result, cache, game::terminal, history, material};
 use shakmaty::{Chess, Color, EnPassantMode, Move, Position, fen::Fen, uci::UciMove};
 use std::io::{BufWriter, Write};
 use std::{collections::BTreeMap, fs, path::Path};
 use tablebase_probe::{Tablebase, Wdl, material_name};
 
-const HELP: &str = "Usage: tablebase-3 analyze-benchmark NAME | --log FILE
+const HELP: &str = "Usage: tablebase-3 analyze-benchmark NAME | --log FILE | --frontier NAME
     [--table CLASS] [--tables FILE] [--verbose] [--entries FILE]
+    [--allocation [--baseline-tables FILE]]
+--allocation ranks six-piece file pairs by WDL coverage per MB with 95% intervals.
+--frontier replays the large tier games from a saved frontier, using active tables.
 Use the saved candidate snapshot (active tables for TSV), or override with --tables.
 Count each game at its first playable matching WDL with a reset halfmove clock.
 --entries creates a TSV of entry positions and outcomes for paired analysis.
@@ -251,6 +255,7 @@ fn analyze(
 
 pub(crate) fn run(args: &[String], default: &Path) -> Result<()> {
     let mut export = None;
+    let (mut allocation, mut baseline, mut frontier) = (false, None, None);
     let mut args = args.iter();
     let (mut name, mut log, mut tables, mut filter, mut verbose) = (None, None, None, None, false);
     while let Some(arg) = args.next() {
@@ -259,6 +264,9 @@ pub(crate) fn run(args: &[String], default: &Path) -> Result<()> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--allocation" => allocation = true,
+            "--baseline-tables" => baseline = Some(Path::new(args.next().ok_or(HELP)?)),
+            "--frontier" if frontier.is_none() => frontier = Some(args.next().ok_or(HELP)?),
             "--log" if name.is_none() && log.is_none() => log = Some(args.next().ok_or(HELP)?),
             "--tables" => tables = Some(Path::new(args.next().ok_or(HELP)?)),
             "--table" => filter = Some(material_name(&material(args.next().ok_or(HELP)?)?)),
@@ -268,7 +276,18 @@ pub(crate) fn run(args: &[String], default: &Path) -> Result<()> {
             _ => return Err(HELP.into()),
         }
     }
-    let (games, path) = if let Some(file) = log {
+    if (allocation && (export.is_some() || verbose)) || (!allocation && baseline.is_some()) {
+        return Err(HELP.into());
+    }
+    let (games, path) = if let Some(run) = frontier {
+        if log.is_some() || name.is_some() {
+            return Err(HELP.into());
+        }
+        (
+            super::frontier::large_games(run)?,
+            tables.unwrap_or(default).to_owned(),
+        )
+    } else if let Some(file) = log {
         (
             read_log(&fs::read_to_string(file)?)?,
             tables.unwrap_or(default).to_owned(),
@@ -286,6 +305,10 @@ pub(crate) fn run(args: &[String], default: &Path) -> Result<()> {
         return Err("no games".into());
     }
     let tb = Tablebase::load(&path)?;
+    if allocation {
+        let old = baseline.map(Tablebase::load).transpose()?;
+        return allocation::report(&games, &tb, old.as_ref(), filter.as_deref());
+    }
     let mut entries = export
         .map(fs::File::create_new)
         .transpose()?

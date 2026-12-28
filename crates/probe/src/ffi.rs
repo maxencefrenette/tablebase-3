@@ -44,7 +44,7 @@ pub extern "C" fn tb3_coverage() {
 ///
 /// Returns the largest supported piece count, including kings. Writes the
 /// same count to `limit` unless `TB3_BENCHMARK` is `trace` or `plain`. Both
-/// modes request up to seven pieces, and only `trace` records attempts.
+/// modes request at least seven pieces, and only `trace` records attempts.
 /// Failure unloads the previous table and sets both counts to zero.
 ///
 /// # Safety
@@ -60,7 +60,7 @@ pub unsafe extern "C" fn tb3_load(path: *const c_char, limit: &mut i32) -> i32 {
     let mode = std::env::var("TB3_BENCHMARK").unwrap_or_default();
     crate::coverage::enable(&mode);
     *limit = if count > 0 && matches!(mode.as_str(), "trace" | "plain") {
-        7
+        (count as i32).max(7)
     } else {
         count as i32
     };
@@ -210,10 +210,17 @@ pub extern "C" fn tb3_probe_wdl(
         'w',
     );
     let count = (white | black).count_ones() as usize;
-    // All six-piece records have two pawns and one mobile piece
+    let table = TABLE.read().unwrap();
+    let Some(tb) = table.as_ref() else {
+        return i32::MAX;
+    };
+    if count > tb.max_pieces() {
+        return i32::MAX;
+    }
+    // Optimized six-piece records have two pawns and one mobile piece
     // (apart from the king) on each side. Reject unsupported material
-    // before locking the table or constructing a board.
-    if count == 6 {
+    // before constructing a board.
+    if count == 6 && tb.sparse.is_empty() {
         let mobile = !(pawn | king);
         if pawn.count_ones() != 2
             || !(white & mobile).is_power_of_two()
@@ -221,13 +228,6 @@ pub extern "C" fn tb3_probe_wdl(
         {
             return i32::MAX;
         }
-    }
-    let table = TABLE.read().unwrap();
-    let Some(tb) = table.as_ref() else {
-        return i32::MAX;
-    };
-    if count > tb.max_pieces() {
-        return i32::MAX;
     }
     match tb.probe_wdl_stockfish(
         white, black, pawn, knight, bishop, rook, queen, king, turn, ep,

@@ -1,5 +1,5 @@
 //! Optional, process-wide recording for the one-game-per-worker UCI benchmark.
-//! Keep names and allocation out of the hot path. Each side uses five 3-bit counts.
+//! Keep names and allocation out of the hot path. Each side uses five 4-bit counts.
 use crate::material::{key, name};
 use shakmaty::Board;
 use std::{
@@ -16,7 +16,7 @@ const QUERIES: u8 = 2;
 static MODE: AtomicU8 = AtomicU8::new(0);
 // Only used by the speed benchmark. Drain after each timed search.
 static CALLS: Mutex<Vec<[u64; 10]>> = Mutex::new(Vec::new());
-static SEEN: Mutex<BTreeSet<(u32, char)>> = Mutex::new(BTreeSet::new());
+static SEEN: Mutex<BTreeSet<(u64, char)>> = Mutex::new(BTreeSet::new());
 
 pub(super) fn enable(mode: &str) {
     MODE.store(
@@ -65,7 +65,7 @@ fn record(white: u64, black: u64, roles: [u64; 5], kind: char) {
         roles
             .iter()
             .enumerate()
-            .map(|(i, b)| (mask & b).count_ones() << (3 * i))
+            .map(|(i, b)| u64::from((mask & b).count_ones()) << (4 * i))
             .sum()
     };
     SEEN.lock().unwrap().insert((
@@ -104,7 +104,7 @@ pub(super) fn promotions() {
         for i in 1..5 {
             SEEN.lock()
                 .unwrap()
-                .insert((key(1 << (3 * i), 0, 1, 0), 'i'));
+                .insert((key(1 << (4 * i), 0, 1, 0), 'i'));
         }
     }
 }

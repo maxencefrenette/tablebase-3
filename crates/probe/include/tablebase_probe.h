@@ -14,7 +14,7 @@ extern "C" {
 // kings) and writes the maximum piece count to request. Coverage can be
 // partial even within a supported material class. Failure unloads the table
 // and sets both values to zero. Keep mapped files immutable while loaded.
-// TB3_BENCHMARK=trace requests up to seven pieces to record misses. The
+// TB3_BENCHMARK=trace requests at least seven pieces to record misses. The
 // value "plain" requests the same range without recording.
 int32_t tb3_load(const char* path, int32_t* limit);
 
