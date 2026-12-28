@@ -154,8 +154,10 @@ impl Target {
         let mut writer = format::Writer::new(File::create_new(out)?)?;
         writer.replace(tb.streams(), self.key(), &section)?;
         writer.finish()?;
-        if out.metadata()?.len() >= budget {
-            return Err(io::Error::other("generated tables would reach 1 GB"));
+        if out.metadata()?.len() > budget {
+            return Err(io::Error::other(format!(
+                "generated archive exceeds its {budget}-byte budget"
+            )));
         }
         drop(tb);
         Tablebase::load(out)?;

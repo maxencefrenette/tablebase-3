@@ -53,7 +53,8 @@ pub fn render(path: &Path, sizes: [u64; 3], estimates: [Estimate; 3], pairs: usi
         };
         writeln!(s,r#"<path d="M72 {at:.2}H896" stroke="{grid}"/><text x="57" y="{:.2}" text-anchor="end">{label}</text>"#,at+5.).unwrap();
     }
-    for mb in (0..=1000).step_by(200) {
+    let max_mb = LIMIT / 1_000_000;
+    for mb in (0..=max_mb).step_by((max_mb / 5) as usize) {
         let at = x(mb * 1_000_000);
         writeln!(s,r##"<path d="M{at:.2} 314v5" stroke="#171717"/><text x="{at:.2}" y="339" text-anchor="middle">{mb}</text>"##).unwrap();
     }

@@ -235,7 +235,7 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
         let delta = path.metadata()?.len();
         size += delta;
         if size > format::LIMIT {
-            return Err(format!("family exceeds 1 GB ({size} bytes)").into());
+            return Err(format!("family exceeds {} GB ({size} bytes)", format::LIMIT_GB).into());
         }
         Tablebase::load(&path)?;
         println!("{layer}: +{delta} bytes | {size} bytes cumulative");
@@ -292,30 +292,32 @@ pub fn pack(input: &Path, dir: &Path, config: &Path) -> Result<()> {
 }
 
 pub fn run(args: &[String], default: &Path, dir: &Path) -> Result<()> {
-    const HELP: &str =
+    let help = format!(
         "Usage: tablebase-3 generate --tiers [--tables FILE] [--plan FILE] [--out DIR]
 Partition the active archive into nested layers without solving positions.
 Default plan: tiers.yaml. Each tier lists piece counts and optional classes.
 Named classes override piece counts. Set move_dependencies_forward to false
 to reject missing prerequisites in earlier tiers. For five-piece classes,
 wdl lists outcomes to load earlier and dtz lists distances to load later.
-The combined limit is 1 GB.";
+The combined limit is {} GB.",
+        format::LIMIT_GB
+    );
     let mut input = default;
     let mut output = dir;
     let mut plan = workspace_root().join("tiers.yaml");
     if matches!(args,[a] if a=="--help"||a=="-h") {
-        println!("{HELP}");
+        println!("{help}");
         return Ok(());
     }
     for pair in args.chunks(2) {
         let [flag, value] = pair else {
-            return Err(HELP.into());
+            return Err(help.into());
         };
         match flag.as_str() {
             "--tables" => input = Path::new(value),
             "--out" => output = Path::new(value),
             "--plan" => plan = value.into(),
-            _ => return Err(HELP.into()),
+            _ => return Err(help.into()),
         }
     }
     pack(input, output, &plan)

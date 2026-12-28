@@ -8,7 +8,9 @@ use std::{
 pub(crate) mod packet;
 /// A tier is a prefix of these files. Other filenames are standalone archives.
 pub const LAYERS: [&str; 3] = ["small.wdl", "medium.wdl", "large.wdl"];
-pub const LIMIT: u64 = 1_000_000_000;
+/// Decimal storage budget for all installed layers together, including headers.
+pub const LIMIT_GB: u64 = 2;
+pub const LIMIT: u64 = LIMIT_GB * 1_000_000_000;
 
 /// The two extension filenames are reserved. Their records depend on every
 /// earlier layer, identified by a chain of BLAKE3 digests.

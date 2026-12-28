@@ -11,19 +11,19 @@
 <path d="M72 123.60H896" stroke="#cccccc"/><text x="57" y="128.60" text-anchor="end">20</text>
 <path d="M72 76.00H896" stroke="#cccccc"/><text x="57" y="81.00" text-anchor="end">25</text>
 <path d="M72.00 314v5" stroke="#171717"/><text x="72.00" y="339" text-anchor="middle">0</text>
-<path d="M236.80 314v5" stroke="#171717"/><text x="236.80" y="339" text-anchor="middle">200</text>
-<path d="M401.60 314v5" stroke="#171717"/><text x="401.60" y="339" text-anchor="middle">400</text>
-<path d="M566.40 314v5" stroke="#171717"/><text x="566.40" y="339" text-anchor="middle">600</text>
-<path d="M731.20 314v5" stroke="#171717"/><text x="731.20" y="339" text-anchor="middle">800</text>
-<path d="M896.00 314v5" stroke="#171717"/><text x="896.00" y="339" text-anchor="middle">1000</text>
+<path d="M236.80 314v5" stroke="#171717"/><text x="236.80" y="339" text-anchor="middle">400</text>
+<path d="M401.60 314v5" stroke="#171717"/><text x="401.60" y="339" text-anchor="middle">800</text>
+<path d="M566.40 314v5" stroke="#171717"/><text x="566.40" y="339" text-anchor="middle">1200</text>
+<path d="M731.20 314v5" stroke="#171717"/><text x="731.20" y="339" text-anchor="middle">1600</text>
+<path d="M896.00 314v5" stroke="#171717"/><text x="896.00" y="339" text-anchor="middle">2000</text>
 <text x="484" y="364" text-anchor="middle" font-weight="600">Cumulative storage (MB)</text>
-<path d="M72 314.00 L144.02 164.60 L493.95 143.22 L895.79 151.44 H896" fill="none" stroke="#1f77b4" stroke-width="2"/>
+<path d="M72 314.00 L107.49 174.46 L282.46 177.75 L896.00 199.11 H896" fill="none" stroke="#1f77b4" stroke-width="2"/>
 <circle cx="72" cy="314.00" r="4" fill="#1f77b4"/>
-<path d="M144.02 213.89V115.24m-8 0h16 M144.02 213.89m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="144.02" cy="164.60" r="7" fill="#1f77b4" stroke="white"/>
-<path d="M493.95 194.18V92.18m-8 0h16 M493.95 194.18m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="493.95" cy="143.22" r="7" fill="#1f77b4" stroke="white"/>
-<path d="M895.79 200.75V100.42m-8 0h16 M895.79 200.75m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="895.79" cy="151.44" r="7" fill="#1f77b4" stroke="white"/>
+<path d="M107.49 225.38V123.47m-8 0h16 M107.49 225.38m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="107.49" cy="174.46" r="7" fill="#1f77b4" stroke="white"/>
+<path d="M282.46 227.02V126.76m-8 0h16 M282.46 227.02m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="282.46" cy="177.75" r="7" fill="#1f77b4" stroke="white"/>
+<path d="M896.00 248.36V149.80m-8 0h16 M896.00 248.36m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="896.00" cy="199.11" r="7" fill="#1f77b4" stroke="white"/>
 </g>
 </svg>

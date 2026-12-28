@@ -139,8 +139,11 @@ pub fn generate_five(base: &Path, path: &Path, jobs: usize) -> io::Result<()> {
         format::OVERHEAD as u64 + tb.records().len() as u64 + fs::metadata(base)?.len() + three;
     generate_classes(&Material::<3>::classes(), &tb, jobs, |section| {
         size += section.len() as u64;
-        if size >= 1_000_000_000 {
-            return Err(io::Error::other("generated tables would reach 1 GB"));
+        if size > format::LIMIT {
+            return Err(io::Error::other(format!(
+                "generated tables exceed {} GB",
+                format::LIMIT_GB
+            )));
         }
         out.append(&section)
     })?;

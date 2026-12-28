@@ -88,7 +88,7 @@ fn inputs(dir: &Path, binary: &Path, seed: u64, skip: usize, pairs: usize) -> Re
         hashes[i] = cache::hash(&path)?;
     }
     if sizes[2] > format::LIMIT {
-        return Err("combined tiers exceed 1 GB".into());
+        return Err(format!("combined tiers exceed {} GB", format::LIMIT_GB).into());
     }
     Ok(Run {
         version: cache::VERSION.into(),
@@ -472,7 +472,11 @@ fn summarize(run: &Run, data: &[Opening], chart: Option<&Path>) -> Result<()> {
         "Differences in Elo gain | medium − small {} | large − medium {}",
         estimates[4], estimates[5]
     );
-    println!("Normalized linear AUC (0–1 GB): {}", estimates[3]);
+    println!(
+        "Normalized linear AUC (0–{} GB): {}",
+        format::LIMIT_GB,
+        estimates[3]
+    );
     if let Some(path) = chart {
         let [small, medium, large, ..] = estimates;
         crate::charts::frontier(path, run.sizes, [small, medium, large], run.pairs)?;
@@ -529,15 +533,17 @@ mod tests {
 
     #[test]
     fn linear_weights_include_unused_budget() {
-        let sizes = [100_000_000, 500_000_000, 1_000_000_000];
-        assert_eq!(auc(sizes, [1., 0., 0.]), 0.25);
-        assert_eq!(auc(sizes, [0., 1., 0.]), 0.45);
-        assert_eq!(auc(sizes, [0., 0., 1.]), 0.25);
+        let sizes = [100_000_000, 500_000_000, 2_000_000_000];
+        assert!(validate_sizes(sizes).is_ok());
+        assert!(validate_sizes([sizes[0], sizes[1], sizes[2] + 1]).is_err());
+        assert_eq!(auc(sizes, [1., 0., 0.]), 0.125);
+        assert_eq!(auc(sizes, [0., 1., 0.]), 0.475);
+        assert_eq!(auc(sizes, [0., 0., 1.]), 0.375);
         assert_eq!(
             auc([100_000_000, 500_000_000, 900_000_000], [0., 0., 1.]),
-            0.30
+            0.65
         );
-        assert_eq!(auc(sizes, [0., -2., 0.]), -0.90);
+        assert_eq!(auc(sizes, [0., -2., 0.]), -0.95);
     }
 
     #[test]
@@ -549,7 +555,7 @@ mod tests {
             seed: 4,
             skip: 0,
             pairs: 4,
-            sizes: [100_000_000, 500_000_000, 1_000_000_000],
+            sizes: [100_000_000, 500_000_000, 2_000_000_000],
             hashes: NAMES.map(str::to_string),
         };
         let mut old = run.clone();
@@ -571,7 +577,7 @@ mod tests {
             assert_eq!(tier.value, 0.);
             assert!(tier.ci.is_none());
         }
-        assert!((change[3].value - 0.05 * elo(11. / 16.)).abs() < 1e-8);
+        assert!((change[3].value - 0.025 * elo(11. / 16.)).abs() < 1e-8);
         assert!(change[3].ci.is_some());
         old.seed += 1;
         assert!(comparison(&run, &data, &old, &data).is_err());
@@ -596,7 +602,7 @@ mod tests {
         let e = estimate(sizes, &[[1; 3], [2; 3], [3; 3], [3; 3]]).unwrap();
         for i in 0..3 {
             assert_eq!(e[i].ci, e[0].ci);
-            assert!((e[3].ci.unwrap()[0] - 0.95 * e[i].ci.unwrap()[0]).abs() < 1e-8);
+            assert!((e[3].ci.unwrap()[0] - 0.975 * e[i].ci.unwrap()[0]).abs() < 1e-8);
         }
         assert_eq!(e[4].value, 0.);
         assert_eq!(e[5].value, 0.);

@@ -16,7 +16,17 @@ use tablebase_probe::{
 // may keep advancing, so a stored position never needs an omitted push.
 // File pairs are canonical under reflection and, when valid, color swap.
 type Groups = &'static [(&'static str, &'static str)];
+// With interchangeable pawns (or identical officers on opposing sides),
+// reflection and swapping leave 20 file pairs. "all" also keeps same-file
+// pawns that have already passed each other.
+const ALL_PAIRS: Groups = &[(
+    "aa ab ac ad ae af ag ah bb bc bd be bf bg cc cd ce cf dd de",
+    "all",
+)];
 const SELECTION: &[(&str, Groups)] = &[
+    ("KBPPvKB", &[("ab", "22")]),
+    ("KBPPvKN", &[("ab", "22")]),
+    ("KBPPvKR", &[("ab", "22")]),
     (
         "KBPvKBP",
         &[("aa", "23"), ("bb", "26 34"), ("cc", "24"), ("dd", "34")],
@@ -30,11 +40,13 @@ const SELECTION: &[(&str, Groups)] = &[
             ("dd", "35 44 53"),
         ],
     ),
-    ("KNPPvKN", &[("ab", "32"), ("ag", "66")]),
+    ("KNPPvKB", &[("ab", "22")]),
+    ("KNPPvKN", ALL_PAIRS),
+    ("KNPPvKR", &[("ab", "22")]),
     ("KNPvKNP", &[("aa cc", "22"), ("bb", "23"), ("dd", "34")]),
     ("KQPPvKB", &[("ab bc", "33 42")]),
     ("KQPPvKN", &[("ab", "33 42"), ("bc", "34")]),
-    ("KQPPvKQ", &[("ab", "32"), ("bc", "34 43")]),
+    ("KQPPvKQ", &[("ab ac af ag bc bd be bf bg cd cf", "22")]),
     ("KQPPvKR", &[("ab ac bc", "33 42"), ("ag", "43")]),
     (
         "KQPvKBP",
@@ -54,7 +66,7 @@ const SELECTION: &[(&str, Groups)] = &[
             ("dd", "35 44 53"),
         ],
     ),
-    ("KQPvKQP", &[("aa", "26 34"), ("bb", "34")]),
+    ("KQPvKQP", &[("aa ab af ag bb bf bg cc dd", "22")]),
     (
         "KQPvKRP",
         &[("aa", "26 33 42"), ("bb cc", "34 43"), ("dd", "35 44 53")],
@@ -84,6 +96,7 @@ const SELECTION: &[(&str, Groups)] = &[
             ("cd", "34"),
         ],
     ),
+    ("KRPPvKQ", &[("ab", "22")]),
     (
         "KRPPvKR",
         &[
@@ -100,33 +113,9 @@ const SELECTION: &[(&str, Groups)] = &[
             ("de", "45"),
         ],
     ),
-    (
-        "KRPvKBP",
-        &[
-            ("aa", "26 34 43 62"),
-            ("ab", "43"),
-            ("ba", "23"),
-            ("bb", "26 34 52"),
-            ("cc dd", "35 44 53"),
-        ],
-    ),
-    (
-        "KRPvKNP",
-        &[("aa", "26 34 43"), ("bb", "35 43"), ("cc", "35 44 53")],
-    ),
-    (
-        "KRPvKRP",
-        &[
-            ("aa ab", "22"),
-            ("ac af ag", "34 43 52"),
-            ("ad ae", "34 43"),
-            ("ah bg", "25 34"),
-            ("bb", "24"),
-            ("bc bf", "25 34 43 52"),
-            ("cc", "23"),
-            ("cf dd", "34"),
-        ],
-    ),
+    ("KRPvKBP", &[("aa ab ba bb cc dd", "22")]),
+    ("KRPvKNP", &[("aa ab ac bb cc dd", "22")]),
+    ("KRPvKRP", ALL_PAIRS),
 ];
 
 fn files(m: Material<4>) -> Option<Groups> {
@@ -150,6 +139,9 @@ fn groups(
         pairs.split_ascii_whitespace().map(move |name| {
             let files = [name.as_bytes()[0], name.as_bytes()[1]].map(|f| (f - b'a') as usize);
             let mut positions = roots(family, files);
+            if starts == "all" {
+                return (family, positions);
+            }
             positions.retain(|&[a, b]| {
                 let first = a.rank() as u8 + 1;
                 let second = b.rank() as u8 + 1;
@@ -236,7 +228,9 @@ pub fn generate_six(base: &Path, path: &Path, jobs: usize, limit: u64) -> io::Re
     }
     let tb = Tablebase::load(base)?;
     let mut out = format::Writer::new(File::create_new(path)?)?;
-    let mut bytes = format::OVERHEAD as u64;
+    // Repacking the flat intermediate adds a parent digest and envelope
+    // for each extension. Include them when checking the installed size.
+    let mut bytes = (format::OVERHEAD + (format::LAYERS.len() - 1) * format::LAYER_OVERHEAD) as u64;
     let mut partial = Vec::new();
     for stream in tb.streams() {
         for r in format::records(stream) {
@@ -262,10 +256,10 @@ pub fn generate_six(base: &Path, path: &Path, jobs: usize, limit: u64) -> io::Re
         let n = segments.len();
         let section = encode(m, segments)?;
         bytes += section.len() as u64;
-        if bytes >= limit {
-            return Err(io::Error::other(
-                "generated tables would reach 1 GB. If reusing older files, rebuild with generate --six --fresh",
-            ));
+        if bytes > limit {
+            return Err(io::Error::other(format!(
+                "generated tiers exceed {limit} bytes. If reusing older files, rebuild with generate --six --fresh"
+            )));
         }
         eprintln!("{}: {n} pawn placements, {} bytes", m.name(), section.len());
         out.append(&section)?;
@@ -280,6 +274,30 @@ pub fn generate_six(base: &Path, path: &Path, jobs: usize, limit: u64) -> io::Re
 mod tests {
     use super::*;
     #[test]
+    fn all_pairs_cover_every_distinct_pawn_placement() {
+        for m in Material::<4>::classes()
+            .into_iter()
+            .filter(|&m| files(m) == Some(ALL_PAIRS))
+        {
+            let family = Family::new(m).unwrap();
+            let placements: std::collections::HashSet<_> =
+                groups(m).unwrap().flat_map(|(_, pairs)| pairs).collect();
+            for a in 8..56 {
+                for b in 8..56 {
+                    if a != b {
+                        let pair = [a, b].map(shakmaty::Square::new);
+                        assert!(
+                            placements.contains(&family.canonical(pair).0),
+                            "{} {pair:?}",
+                            m.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn configured_pairs_are_unique_and_canonical() {
         let mut seen = std::collections::HashSet::new();
         for m in Material::<4>::classes()
@@ -288,11 +306,13 @@ mod tests {
         {
             assert!(seen.insert(m.name()));
             for &(files, starts) in files(m).unwrap() {
-                for (pairs, range) in [(files, b'a'..=b'h'), (starts, b'2'..=b'7')] {
-                    for pair in pairs.split_ascii_whitespace() {
-                        assert!(pair.len() == 2 && pair.bytes().all(|c| range.contains(&c)));
-                    }
-                }
+                let valid = |pairs: &str, range: std::ops::RangeInclusive<u8>| {
+                    pairs
+                        .split_ascii_whitespace()
+                        .all(|pair| pair.len() == 2 && pair.bytes().all(|c| range.contains(&c)))
+                };
+                assert!(valid(files, b'a'..=b'h'));
+                assert!(starts == "all" || valid(starts, b'2'..=b'7'));
             }
             let mut pairs = std::collections::HashSet::new();
             for (family, roots) in groups(m).unwrap() {
