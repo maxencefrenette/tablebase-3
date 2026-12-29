@@ -4,15 +4,20 @@ small:
     KBBBvK: [wdl]
     KBBNvK: [wdl]
     KBBPvK: [wdl]
+    KBBvKN: [wdl, dtz]
     KBNNvK: [wdl]
     KBNPvK: [wdl]
-    KBNvKN: [wdl]
+    KBNvKN: [wdl, dtz]
     KBPPvK: [wdl]
     KBPvKB: [wdl]
     KBPvKP: [wdl]
     KNNNvK: [wdl]
     KNNPvK: [wdl]
-    KNNvKN: [wdl]
+    KNNvKB: [wdl, dtz]
+    KNNvKN: [wdl, dtz]
+    KNNvKP: [wdl, dtz]
+    KNNvKQ: [wdl]
+    KNNvKR: [wdl, dtz]
     KNPPvK: [wdl]
     KNPvKN: [wdl]
     KNPvKP: [wdl]
@@ -54,6 +59,7 @@ small:
     KRBBvK: [wdl]
     KRBNvK: [wdl]
     KRBPvK: [wdl]
+    KRBvKB: [wdl, dtz]
     KRBvKR: [wdl, dtz]
     KRNNvK: [wdl]
     KRNPvK: [wdl]
@@ -71,23 +77,16 @@ small:
 medium:
   classes:
     KBBvKB: [wdl, dtz]
-    KBBvKN: [wdl, dtz]
     KBBvKP: [wdl]
     KBBvKQ: [wdl]
     KBBvKR: [wdl, dtz]
     KBNvKB: [wdl, dtz]
-    KBNvKN: [dtz]
     KBNvKP: [wdl]
     KBNvKQ: [wdl]
     KBNvKR: [wdl, dtz]
     KBPvKN: [wdl]
     KBPvKQ: [wdl]
     KBPvKR: [wdl]
-    KNNvKB: [wdl, dtz]
-    KNNvKN: [dtz]
-    KNNvKP: [wdl, dtz]
-    KNNvKQ: [wdl]
-    KNNvKR: [wdl, dtz]
     KNPvKB: [wdl]
     KNPvKQ: [wdl]
     KNPvKR: [wdl]
@@ -105,7 +104,6 @@ medium:
     KQQvKR: [wdl]
     KQRvKP: [wdl]
     KQRvKQ: [wdl]
-    KRBvKB: [wdl, dtz]
     KRBvKN: [wdl, dtz]
     KRBvKP: [wdl]
     KRBvKQ: [wdl]
@@ -188,17 +186,18 @@ medium:
         cd: "34"
 
     KRPPvKR:
+      wdl: all
+
+    KRPvKBP:
       wdl:
-        aa be ce: "34"
-        ab ac af ag bc: "22"
-        ad bd: "33"
-        ae: "34 43"
-        ah: "24 33"
-        bb bg cd: "23"
-        bf: "23 42"
-        cc: "24"
-        cf: "27 34"
-        de: "45"
+        aa ab ac ag ah ba bb bc cc dd: "22"
+      dtz:
+        dark: "a4a5 c4c5 b2a6 b3a5 b5b7 a4b6 b3b4 a2a3"
+        light: "a3a4 a5a6 b2a5 a3a5 b6b7"
+
+    KRPvKNP:
+      wdl:
+        aa ab ac bb cc dd: "22"
 
     KRPvKRP:
       wdl: all
@@ -249,7 +248,7 @@ large:
 
     KNPPvKN:
       wdl:
-        aa ab ac ad ae af ag ah bb bc bd be bf bg cc cd ce cf de: all
+        ab ac ag ah bc: all
 
     KNPPvKR:
       wdl:
@@ -262,7 +261,7 @@ large:
 
     KQPPvKQ:
       wdl:
-        ab ac af ag bc bd be bf bg cd cf: "22"
+        ab ac ad ae af ag ah bb bc bd be bf bg cc cd ce cf: all
 
     KQPPvKR:
       wdl:
@@ -276,14 +275,3 @@ large:
     KRPPvKQ:
       wdl:
         ab: "22"
-
-    KRPvKBP:
-      wdl:
-        aa ab ba bb cc dd: "22"
-      dtz:
-        dark: "a4a5 c4c5 b2a6 b3a5 b5b7 a4b6 b3b4 a2a3"
-        light: "a3a4 a5a6 b2a5 a3a5 b6b7"
-
-    KRPvKNP:
-      wdl:
-        aa ab ac bb cc dd: "22"

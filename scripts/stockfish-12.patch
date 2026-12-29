@@ -1,5 +1,5 @@
 diff --git a/search.cpp b/search.cpp
-index b79fa6be..723aebab 100644
+index b79fa6be..775dfd82 100644
 --- a/search.cpp
 +++ b/search.cpp
 @@ -1944,9 +1944,10 @@ void Tablebases::rank_root_moves(Position& pos, Search::RootMoves& rootMoves) {
@@ -28,9 +28,25 @@ index b79fa6be..723aebab 100644
      }
 
      if (RootInTB)
-@@ -1979,4 +1986,6 @@ void Tablebases::rank_root_moves(Position& pos, Search::RootMoves& rootMoves) {
+@@ -1979,4 +1986,22 @@ void Tablebases::rank_root_moves(Position& pos, Search::RootMoves& rootMoves) {
          for (auto& m : rootMoves)
              m.tbRank = 0;
++
++        // Partial tables can certify a draw without covering every reply.
++        // Keep searching normally when none of the allowed moves proves it.
++        if (Tb3Limit && Cardinality >= popcount(pos.pieces()) && !pos.can_castle(ANY_CASTLING)
++            && probe_tb3(pos, tb3_probe_wdl) == WDLDraw)
++        {
++            StateInfo st;
++            for (auto& m : rootMoves)
++            {
++                pos.do_move(m.pv[0], st);
++                m.tbRank = probe_tb3(pos, tb3_probe_wdl) == WDLDraw;
++                pos.undo_move(m.pv[0]);
++            }
++            std::stable_partition(rootMoves.begin(), rootMoves.end(),
++                                  [](const RootMove& m) { return m.tbRank != 0; });
++        }
      }
 +    if (Tb3Limit)
 +        Cardinality = tb3_probe_limit(popcount(pos.pieces()), Cardinality);

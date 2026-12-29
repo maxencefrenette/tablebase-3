@@ -16,11 +16,11 @@
 <text x="100" y="319" text-anchor="middle" font-size="14">3-man</text>
 <rect x="156" y="82.000" width="48" height="210.000" fill="#440154"><title>small · 1.03B cumulative (100.000%)</title></rect>
 <text x="180" y="319" text-anchor="middle" font-size="14">4-man</text>
-<rect x="236" y="174.018" width="48" height="117.982" fill="#440154"><title>small · 102B cumulative (56.182%)</title></rect>
-<rect x="236" y="82.000" width="48" height="92.018" fill="#21918c"><title>medium · 181B cumulative (100.000%)</title></rect>
+<rect x="236" y="163.570" width="48" height="128.430" fill="#440154"><title>small · 111B cumulative (61.157%)</title></rect>
+<rect x="236" y="82.000" width="48" height="81.570" fill="#21918c"><title>medium · 181B cumulative (100.000%)</title></rect>
 <text x="260" y="319" text-anchor="middle" font-size="14">5-man</text>
-<rect x="316" y="290.722" width="48" height="1.278" fill="#21918c"><title>medium · 142B cumulative (0.608%)</title></rect>
-<rect x="316" y="289.620" width="48" height="1.102" fill="#fde725"><title>large · 265B cumulative (1.133%)</title></rect>
+<rect x="316" y="290.371" width="48" height="1.629" fill="#21918c"><title>medium · 181B cumulative (0.776%)</title></rect>
+<rect x="316" y="289.653" width="48" height="0.718" fill="#fde725"><title>large · 261B cumulative (1.117%)</title></rect>
 <text x="340" y="319" text-anchor="middle" font-size="14">6-man</text>
 <text x="420" y="319" text-anchor="middle" font-size="14">7-men</text>
 </g>

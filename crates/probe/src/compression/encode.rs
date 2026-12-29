@@ -48,7 +48,10 @@ impl Encoding {
     {
         let wdl = super::nnue::encode(mat, data, model)?;
         let mut out = crate::format::record(mat.key(), crate::format::Kind::Nnue, &wdl);
-        super::packets::encode::distances(data, mat, tile_budget(mat), &mut out)?;
+        // Reconstructing a neural loss mask evaluates the network on every
+        // legal square visited. Keep these tiles smaller than mask packets.
+        const NEURAL_TILE_BUDGET: u32 = 16;
+        super::packets::encode::distances(data, mat, NEURAL_TILE_BUDGET, &mut out)?;
         Ok(out)
     }
 
@@ -115,21 +118,19 @@ pub(super) fn local_distances<const N: usize>(mat: Material<N>) -> bool {
     LOCAL.contains(&mat.name().as_str())
 }
 
-// The costly case is a long sequence of non-zeroing replies on
-// both sides, especially with major pieces. In pawn endings a reset
-// often resolves the probe before any child distances are needed.
+// Larger tiles share more distance predictors. Limit the work per miss
+// for classes that often need many non-zeroing replies at the root.
 fn tile_budget<const N: usize>(mat: Material<N>) -> u32 {
     let major = |color| {
         mat.pieces()
             .iter()
             .any(|p| p.color == color && matches!(p.role, Rook | Queen))
     };
-    if mat.pieces().contains(&Pawn.of(Black)) {
+    if mat.pieces().contains(&Pawn.of(Black)) || matches!(mat.name().as_str(), "KRPvKB" | "KRPvKQ")
+    {
         1536
-    } else if major(White) && major(Black) {
-        224
-    } else if mat.pieces().contains(&Rook.of(White)) {
-        384
+    } else if major(White) && major(Black) || mat.pieces().contains(&Rook.of(White)) {
+        768
     } else {
         1024
     }
@@ -157,6 +158,7 @@ mod tests {
         assert_eq!(policy("KQQQvK").sides, 1);
         assert!(policy("KPPvKB").pawn_rule);
         assert!(!policy("KRPvKR").king_rule);
-        assert_eq!(policy("KQQvKQ").dtz_tile_budget, Some(224));
+        assert_eq!(policy("KQQvKQ").dtz_tile_budget, Some(768));
+        assert_eq!(policy("KRPvKB").dtz_tile_budget, Some(1536));
     }
 }

@@ -117,6 +117,7 @@ pub(super) const OFFSETS: [i32; 16] = [
 
 pub(super) struct Network {
     mid_bias: [i32; D],
+    mid: Box<[[i16; D]; H]>,
     head_bias: [i32; 3],
 }
 
@@ -133,7 +134,13 @@ impl Network {
         {
             return Err(invalid());
         }
+        // Transpose and widen the 3 KiB hidden matrix once. Each input can
+        // then update all 32 outputs in parallel without horizontal sums.
+        let mid = Box::new(std::array::from_fn(|j| {
+            std::array::from_fn(|k| data[MID + k * H + j] as i8 as i16)
+        }));
         Ok(Self {
+            mid,
             mid_bias,
             head_bias,
         })
@@ -155,18 +162,24 @@ impl Network {
                 acc[j] += row[j] as i8 as i16;
             }
         }
-        for x in &mut acc {
-            *x = (*x).max(0);
-        }
-        let mut hidden = [0i16; D];
-        for (a, value) in hidden.iter_mut().enumerate() {
-            let row = &data[MID + a * H..][..H];
-            let mut sum = self.mid_bias[a];
-            for j in 0..H {
-                sum += i32::from(acc[j]) * i32::from(row[j] as i8);
+        let mut sums = self.mid_bias;
+        // Accumulate four inputs per pass over the output vector.
+        const _: () = assert!(H.is_multiple_of(4));
+        for (xs, rows) in acc
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(self.mid.as_chunks::<4>().0)
+        {
+            let [a, b, c, d] = xs.map(|x| i32::from(x.max(0)));
+            for j in 0..D {
+                sums[j] += a * rows[0][j] as i32
+                    + b * rows[1][j] as i32
+                    + c * rows[2][j] as i32
+                    + d * rows[3][j] as i32;
             }
-            *value = ((sum + 32) >> 6).clamp(0, 32767) as i16;
         }
+        let hidden = sums.map(|sum| ((sum + 32) >> 6).clamp(0, 32767) as i16);
         let mut logits = self.head_bias;
         for (a, value) in logits.iter_mut().enumerate() {
             let row = &data[HEAD + a * D..][..D];
