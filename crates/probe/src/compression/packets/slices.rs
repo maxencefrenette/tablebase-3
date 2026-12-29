@@ -65,10 +65,12 @@ fn word(bytes: &[u8], i: usize) -> Option<usize> {
 // of each decoded mask so another row can resume from the rANS state.
 // The cache belongs to one immutable archive. Its key identifies the
 // complete material, pawn placement, piece pair and side to move.
-const SLOTS: usize = 1024;
+// Enough slots for all mobile-piece pairs and turns of one pawn placement.
+// Allocate masks on first use so the first probe needn't initialize ~13 MB.
+const SLOTS: usize = COUNT;
 #[derive(Default)]
 pub(crate) struct Cache {
-    wdl: std::sync::Mutex<Vec<Decoded>>,
+    wdl: std::sync::Mutex<Vec<Option<Box<Decoded>>>>,
     dtz: std::sync::Mutex<[Frame; 32]>,
 }
 
@@ -205,9 +207,9 @@ impl Slice {
         let index = (key as u32).wrapping_mul(0x9e3779b1) >> (32 - SLOTS.ilog2());
         let mut guard = cache.wdl.lock().unwrap();
         if guard.is_empty() {
-            guard.resize_with(SLOTS, Decoded::new);
+            guard.resize_with(SLOTS, || None);
         }
-        let mask = &mut guard[index as usize];
+        let mask = guard[index as usize].get_or_insert_with(|| Box::new(Decoded::new()));
         let mut decoder = if mask.id == key {
             Decoder {
                 state: mask.state,
@@ -699,6 +701,9 @@ mod tests {
             model.lookup(&cache, &data, win),
             Some((Some(Wdl::Win), false))
         );
+
+        // Both king pairs share one decoded packet.
+        assert_eq!(cache.wdl.lock().unwrap().iter().flatten().count(), 1);
 
         // A different material maps to the same slot. An empty stream
         // must not reset the cached row counts under the first key.
