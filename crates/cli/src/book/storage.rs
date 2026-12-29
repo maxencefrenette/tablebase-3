@@ -1,6 +1,6 @@
 //! Squares are file-major from the mover's POV. Store our pawns ascending,
 //! theirs descending, then our NBRQ, their NBRQ and the two kings. Thus the
-//! same ten slots cover promotions, including multiple extra queens.
+//! same eight slots cover promotions, including multiple extra queens.
 use super::*;
 use parquet::{
     basic::{Compression, Encoding, ZstdLevel},
@@ -15,10 +15,9 @@ use parquet::{
 use shakmaty::{CastlingMode, Piece, Setup};
 use std::{fs::File, num::NonZeroU32};
 
-const SCHEMA: &str = "message fishtest12_v2 {
+const SCHEMA: &str = "message fishtest10_v1 {
  REQUIRED INT32 sq0; REQUIRED INT32 sq1; REQUIRED INT32 sq2; REQUIRED INT32 sq3;
  REQUIRED INT32 sq4; REQUIRED INT32 sq5; REQUIRED INT32 sq6; REQUIRED INT32 sq7;
- REQUIRED INT32 sq8; REQUIRED INT32 sq9;
  REQUIRED INT32 king_ours; REQUIRED INT32 king_theirs;
  REQUIRED INT32 state; REQUIRED INT32 fullmove;
  REQUIRED INT32 pawns_ours; REQUIRED INT32 knights_ours; REQUIRED INT32 bishops_ours;
@@ -26,6 +25,9 @@ const SCHEMA: &str = "message fishtest12_v2 {
  REQUIRED INT32 pawns_theirs; REQUIRED INT32 knights_theirs; REQUIRED INT32 bishops_theirs;
  REQUIRED INT32 rooks_theirs; REQUIRED INT32 queens_theirs;
 }";
+const FULLMOVE: usize = PIECES + 1;
+const MATERIAL: usize = FULLMOVE + 1;
+const COLUMNS: usize = MATERIAL + ORDER.len();
 const GROUP: usize = 262144;
 // Checkpoints use the same columns in original PGN order. Only the final
 // book is sorted, after the requested prefix of games has been selected.
@@ -43,14 +45,14 @@ pub(super) fn save(path: &Path, rows: &[Row], level: i32) -> Result<()> {
     for chunk in rows.chunks(GROUP) {
         let mut g = writer.next_row_group()?;
         let mut values = Vec::with_capacity(chunk.len());
-        for idx in 0..24 {
+        for idx in 0..COLUMNS {
             values.clear();
             values.extend(chunk.iter().map(|r| match idx {
-                0..10 => r.squares[idx] as i32,
-                10..12 => r.kings[idx - 10] as i32,
-                12 => r.state as i32,
-                13 => r.fullmove as i32,
-                _ => r.counts[idx - 14] as i32,
+                0..SLOTS => r.squares[idx] as i32,
+                SLOTS..PIECES => r.kings[idx - SLOTS] as i32,
+                PIECES => r.state as i32,
+                FULLMOVE => r.fullmove as i32,
+                _ => r.counts[idx - MATERIAL] as i32,
             }));
             let mut col = g.next_column()?.unwrap();
             col.typed::<Int32Type>().write_batch(&values, None, None)?;
@@ -95,9 +97,9 @@ fn read_rows(
 ) -> Result<()> {
     for i in 0..file.num_row_groups() {
         let g = file.get_row_group(i)?;
-        let cols = columns(&*g, 0..24)?;
+        let cols = columns(&*g, 0..COLUMNS)?;
         for j in 0..cols[0].len() {
-            visit(Row::from_columns(material(&cols[14..], j), &cols, j))?;
+            visit(Row::from_columns(material(&cols[MATERIAL..], j), &cols, j))?;
         }
     }
     Ok(())
@@ -117,9 +119,9 @@ impl Row {
         Self {
             counts,
             squares: std::array::from_fn(|i| cols[i][row] as u8),
-            kings: [cols[10][row] as u8, cols[11][row] as u8],
-            state: cols[12][row] as u32,
-            fullmove: cols[13][row] as u32,
+            kings: [cols[SLOTS][row] as u8, cols[SLOTS + 1][row] as u8],
+            state: cols[PIECES][row] as u32,
+            fullmove: cols[FULLMOVE][row] as u32,
         }
     }
     fn decode(&self) -> Result<Chess> {
@@ -128,15 +130,15 @@ impl Row {
         s.turn = if state & 1 == 0 { White } else { Black };
         let flip = if s.turn == Black { 56 } else { 0 };
         let mut put = |i: usize, piece: Piece| -> Result<()> {
-            let slot = if i < 10 {
+            let slot = if i < SLOTS {
                 self.squares[i]
             } else {
-                self.kings[i - 10]
+                self.kings[i - SLOTS]
             } as u32;
             if slot >= 64 {
                 return Err("invalid square".into());
             }
-            let sq = if i >= 10 {
+            let sq = if i >= SLOTS {
                 slot
             } else {
                 slot % 8 * 8 + slot / 8
@@ -145,7 +147,7 @@ impl Row {
             Ok(())
         };
         let counts = self.counts;
-        if counts.iter().map(|&c| usize::from(c)).sum::<usize>() != 10 {
+        if counts.iter().map(|&c| usize::from(c)).sum::<usize>() != SLOTS {
             return Err("invalid material".into());
         }
         let mut i = 0;
@@ -156,9 +158,9 @@ impl Row {
                 i += 1;
             }
         }
-        put(10, Role::King.of(s.turn))?;
-        put(11, Role::King.of(!s.turn))?;
-        if s.board.occupied().count() != 12 {
+        put(SLOTS, Role::King.of(s.turn))?;
+        put(SLOTS + 1, Role::King.of(!s.turn))?;
+        if s.board.occupied().count() != PIECES {
             return Err("overlapping pieces".into());
         }
         for (i, sq) in CORNERS.into_iter().enumerate() {
@@ -198,7 +200,7 @@ impl Book {
         let mut end = 0;
         for i in 0..file.num_row_groups() {
             let g = file.get_row_group(i)?;
-            let cols = columns(&*g, 14..24)?;
+            let cols = columns(&*g, MATERIAL..COLUMNS)?;
             let mut start = 0;
             while start < cols[0].len() {
                 let counts = material(&cols, start);
@@ -251,7 +253,7 @@ impl Book {
         let mut result = vec![Chess::default(); indices.len()];
         for batch in selected.chunk_by(|a, b| a.0 == b.0) {
             let g = self.file.get_row_group(batch[0].0)?;
-            let cols = columns(&*g, 0..14)?;
+            let cols = columns(&*g, 0..MATERIAL)?;
             for &(_, row, counts, out) in batch {
                 result[out] = Row::from_columns(counts, &cols, row).decode()?;
             }
@@ -268,10 +270,10 @@ mod tests {
     fn exact_round_trip_and_filter() -> Result<()> {
         let mut positions = Vec::new();
         for fen in [
-            "r3k2r/ppp5/8/3pP3/8/8/1P6/R3K2R w KQkq d6 0 17",
-            "r3k2r/1p6/8/8/3Pp3/8/PPP5/R3K2R b KQkq d3 0 21",
-            "4k3/ppppp3/8/8/8/8/PPPPP3/4K3 b - - 8 44",
-            "4k3/ppppp3/8/8/8/8/PPP5/Q2QK3 w - - 4 32",
+            "r3k2r/1p6/8/3pP3/8/8/1P6/R3K2R w KQkq d6 0 17",
+            "r3k2r/1p6/8/8/3Pp3/8/1P6/R3K2R b KQkq d3 0 21",
+            "4k3/pppp4/8/8/8/8/PPPP4/4K3 b - - 8 44",
+            "4k3/ppp5/8/8/8/8/PPP5/Q2QK3 w - - 4 32",
         ] {
             positions.push(
                 fen.parse::<Fen>()?
@@ -287,7 +289,7 @@ mod tests {
         save(&path, &rows, 19)?;
         let book = Book::open(&path, |_| true)?;
         book.verify(&rows)?;
-        let pawns = Book::open(&path, |m| m[0] + m[5] == 10)?;
+        let pawns = Book::open(&path, |m| m[0] + m[5] == SLOTS as u8)?;
         fs::remove_file(path)?;
         assert_eq!(pawns.len(), 1);
         let fen = |p: &Chess| Fen::from_position(p, EnPassantMode::Always).to_string();

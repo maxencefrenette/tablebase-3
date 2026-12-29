@@ -41,8 +41,8 @@ impl Visitor for First {
     }
     fn begin_movetext(&mut self, pos: Chess) -> ControlFlow<Self::Output, Chess> {
         match pos.board().occupied().count() {
-            0..12 => Break(Ok(None)),
-            12 => Break(Ok(first(&pos))),
+            0..PIECES => Break(Ok(None)),
+            PIECES => Break(Ok(first(&pos))),
             _ => Continue(pos),
         }
     }
@@ -52,7 +52,7 @@ impl Visitor for First {
             Err(e) => return Break(Err(format!("illegal PGN move {san}: {e}").into())),
         };
         pos.play_unchecked(m);
-        if pos.board().occupied().count() == 12 {
+        if pos.board().occupied().count() == PIECES {
             Break(Ok(first(pos)))
         } else {
             Continue(())
@@ -172,16 +172,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_capture_to_twelve_keeps_duplicates_and_stops() -> Result<()> {
+    fn first_capture_to_ten_keeps_duplicates_and_stops() -> Result<()> {
         let game = r#"[Event "test"]
 [SetUp "1"]
-[FEN "4k2r/ppppp3/8/8/8/8/1PPPP3/R3K3 w Qk - 0 1"]
+[FEN "4k2r/ppppp3/8/8/8/8/1PPP4/R3K3 w Qk - 0 1"]
 
-1. Rxa7 {+0.04/20 1s} (1. Ra6) Rh1+ 2. Kd2 *
+1. Rxa7 {+0.04/20 1s} (1. Ra6) Rh1+ 2. Ke2 Re1+ 3. Kxe1 d6 *
 
 "#;
         let rows = parse(format!("{game}{game}[Event \"short\"]\n\n1. e4 e5 *\n").as_bytes())?;
-        let expected: Chess = "4k2r/Rpppp3/8/8/8/8/1PPPP3/4K3 b k - 0 1"
+        let expected: Chess = "4k3/Rpppp3/8/8/8/8/1PPP4/4K3 b - - 0 3"
             .parse::<Fen>()?
             .into_position(CastlingMode::Standard)?;
         assert_eq!(rows, vec![Row::pack(&expected); 2]);

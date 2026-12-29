@@ -1,11 +1,14 @@
-//! Fixed-width 12-piece Fishtest book.
+//! Fixed-width 10-piece Fishtest book.
 use crate::{Result, workspace_root};
 use shakmaty::{Chess, Color::*, Position, Role, Square};
 use std::{fs, path::Path};
 mod extract;
 mod storage;
 pub(crate) use storage::Book;
-pub(crate) const BOOK: &str = "data/opening_book/fishtest-12.parquet";
+pub(crate) const BOOK: &str = "data/opening_book/fishtest-10.parquet";
+
+const PIECES: usize = 10;
+const SLOTS: usize = PIECES - 2;
 
 // PNBRQ counts, mover first. Pawns from both sides precede the officers.
 const ORDER: [usize; 10] = [0, 5, 1, 2, 3, 4, 6, 7, 8, 9];
@@ -13,7 +16,7 @@ const CORNERS: [Square; 4] = [Square::A1, Square::H1, Square::A8, Square::H8];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Row {
     counts: [u8; 10],
-    squares: [u8; 10],
+    squares: [u8; SLOTS],
     state: u32,
     kings: [u8; 2],
     fullmove: u32,
@@ -25,7 +28,7 @@ impl Row {
         let flip = if pos.turn() == Black { 56 } else { 0 };
         let kings = sides.map(|c| board.king_of(c).unwrap() as u8 ^ flip);
         let mut counts = [0; 10];
-        let mut squares = [0; 10];
+        let mut squares = [0; SLOTS];
         let mut start = 0;
         for j in ORDER {
             let piece = Role::ALL[j % 5].of(sides[j / 5]);
@@ -73,8 +76,8 @@ pub fn run(args: &[String]) -> Result<()> {
             "--help" | "-h" => {
                 println!(
                     "Usage: tablebase-3 prepare-book [--positions N] [--jobs N]
-Build data/opening_book/fishtest-12.parquet from 2026 tests in a pinned Fishtest LTC revision.
-Take the first playable 12-piece position per game, keeping duplicates.
+Build data/opening_book/fishtest-10.parquet from 2026 tests in a pinned Fishtest LTC revision.
+Take the first playable 10-piece position per game, keeping duplicates.
 Defaults to 10 million starts and five parallel jobs. Requires curl and
 downloads roughly 13 GB. Rerun after interruption to reuse completed files."
                 );
@@ -86,7 +89,7 @@ downloads roughly 13 GB. Rerun after interruption to reuse completed files."
     if count == 0 || jobs == 0 {
         return Err("positions and jobs must be positive".into());
     }
-    let work = dir.join(format!(".build-{}", extract::REV));
+    let work = dir.join(format!(".build-{PIECES}-{}", extract::REV));
     fs::create_dir_all(&work)?;
     let lock = fs::File::options()
         .create(true)

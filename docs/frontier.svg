@@ -1,15 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="384" viewBox="0 0 940 384" role="img">
-<title>Estimated endgame Elo gain over raw Stockfish by storage · 9552 color-reversed opening pairs per tier</title>
+<title>Estimated endgame Elo gain over raw Stockfish by storage · 480 color-reversed opening pairs per tier</title>
 <rect width="940" height="384" fill="white"/>
 <g font-family="system-ui, sans-serif" font-size="14" fill="#171717">
 <text x="24" y="34" font-size="25" font-family="Georgia, serif">Endgame Elo gain over raw Stockfish</text>
-<text x="896" y="33" text-anchor="end">9552 pairs per tier · 95% bootstrap intervals</text>
+<text x="896" y="33" text-anchor="end">480 pairs per tier · 95% bootstrap intervals</text>
 <path d="M72 314.00H896" stroke="#333333"/><text x="57" y="319.00" text-anchor="end">0</text>
-<path d="M72 266.40H896" stroke="#cccccc"/><text x="57" y="271.40" text-anchor="end">5</text>
-<path d="M72 218.80H896" stroke="#cccccc"/><text x="57" y="223.80" text-anchor="end">10</text>
-<path d="M72 171.20H896" stroke="#cccccc"/><text x="57" y="176.20" text-anchor="end">15</text>
-<path d="M72 123.60H896" stroke="#cccccc"/><text x="57" y="128.60" text-anchor="end">20</text>
-<path d="M72 76.00H896" stroke="#cccccc"/><text x="57" y="81.00" text-anchor="end">25</text>
+<path d="M72 254.50H896" stroke="#cccccc"/><text x="57" y="259.50" text-anchor="end">10</text>
+<path d="M72 195.00H896" stroke="#cccccc"/><text x="57" y="200.00" text-anchor="end">20</text>
+<path d="M72 135.50H896" stroke="#cccccc"/><text x="57" y="140.50" text-anchor="end">30</text>
+<path d="M72 76.00H896" stroke="#cccccc"/><text x="57" y="81.00" text-anchor="end">40</text>
 <path d="M72.00 314v5" stroke="#171717"/><text x="72.00" y="339" text-anchor="middle">0</text>
 <path d="M236.80 314v5" stroke="#171717"/><text x="236.80" y="339" text-anchor="middle">400</text>
 <path d="M401.60 314v5" stroke="#171717"/><text x="401.60" y="339" text-anchor="middle">800</text>
@@ -17,13 +16,13 @@
 <path d="M731.20 314v5" stroke="#171717"/><text x="731.20" y="339" text-anchor="middle">1600</text>
 <path d="M896.00 314v5" stroke="#171717"/><text x="896.00" y="339" text-anchor="middle">2000</text>
 <text x="484" y="364" text-anchor="middle" font-weight="600">Cumulative storage (MB)</text>
-<path d="M72 314.00 L121.04 153.20 L589.30 125.25 L895.24 121.26 H896" fill="none" stroke="#1f77b4" stroke-width="2"/>
+<path d="M72 314.00 L121.04 214.87 L589.30 156.50 L895.24 208.39 H896" fill="none" stroke="#1f77b4" stroke-width="2"/>
 <circle cx="72" cy="314.00" r="4" fill="#1f77b4"/>
-<path d="M121.04 169.51V137.23m-8 0h16 M121.04 169.51m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="121.04" cy="153.20" r="7" fill="#1f77b4" stroke="white"/>
-<path d="M589.30 141.40V109.61m-8 0h16 M589.30 141.40m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="589.30" cy="125.25" r="7" fill="#1f77b4" stroke="white"/>
-<path d="M895.24 137.41V104.92m-8 0h16 M895.24 137.41m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
-<circle cx="895.24" cy="121.26" r="7" fill="#1f77b4" stroke="white"/>
+<path d="M121.04 255.84V173.82m-8 0h16 M121.04 255.84m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="121.04" cy="214.87" r="7" fill="#1f77b4" stroke="white"/>
+<path d="M589.30 195.43V115.28m-8 0h16 M589.30 195.43m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="589.30" cy="156.50" r="7" fill="#1f77b4" stroke="white"/>
+<path d="M895.24 245.07V171.65m-8 0h16 M895.24 245.07m-8 0h16" fill="none" stroke="#1f77b4" stroke-width="1.6"/>
+<circle cx="895.24" cy="208.39" r="7" fill="#1f77b4" stroke="white"/>
 </g>
 </svg>

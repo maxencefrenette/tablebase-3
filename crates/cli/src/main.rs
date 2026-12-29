@@ -288,7 +288,7 @@ fn installed_archive(dir: &Path) -> std::path::PathBuf {
 fn main() -> Result<()> {
     const HELP: &str = "Usage: tablebase-3 <command> [options]
 
-  prepare-book       Build the 12-piece Fishtest book
+  prepare-book       Build the 10-piece Fishtest book
   generate           Solve tables (--max-men N) or partition existing data (--tiers)
   verify             Verify a stored class (--table NAME)
   probe              Look up WDL or DTZ for a FEN

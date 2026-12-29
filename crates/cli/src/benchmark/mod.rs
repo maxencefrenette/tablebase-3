@@ -40,7 +40,7 @@ const LOG_HEADER: &str =
     "pair\tassisted\thalfpoints\tend\thits\tfirst_hit_men\tbaseline_us\tassisted_us\tposition";
 const HELP: &str = "Usage: tablebase-3 benchmark [options]
 
-Measure endgame Elo on 12-piece Fishtest positions. Play both colors with the
+Measure endgame Elo on 10-piece Fishtest positions. Play both colors with the
 same Stockfish executable, one thread and 4 MiB hash per side. The baseline
 uses no tables by default. Each side gets 1s + 10ms per move.
 Run mise run benchmark-setup once to get started.

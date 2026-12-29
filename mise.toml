@@ -10,7 +10,7 @@ description = "Build Stockfish and prepare the Fishtest endgame book"
 depends = ["stockfish"]
 run = """
 cargo build --release -p tablebase-3
-if [ ! -f data/opening_book/fishtest-12.parquet ]; then
+if [ ! -f data/opening_book/fishtest-10.parquet ]; then
     target/release/tablebase-3 prepare-book
 fi
 if [ ! -f data/tablebase/small.wdl ] && [ ! -f data/tablebase/5man.wdl ] && [ ! -f data/tablebase/4man.wdl ] && [ ! -f data/tablebase/3man.wdl ]; then
