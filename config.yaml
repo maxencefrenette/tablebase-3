@@ -189,17 +189,19 @@ medium:
 
     KRPPvKR:
       wdl:
-        aa cc ce: "34"
-        ab bc: "22"
-        ac ag bf: "24 33 42"
-        ad bd: "35 44 53"
-        ae cd: "34 43"
-        af: "25 34 43 52"
-        ah bg: "24 33"
-        bb: "24"
-        be: "45 54"
-        cf: "27 35 44"
+        aa be ce: "34"
+        ab ac af ag bc: "22"
+        ad bd: "33"
+        ae: "34 43"
+        ah: "24 33"
+        bb bg cd: "23"
+        bf: "23 42"
+        cc: "24"
+        cf: "27 34"
         de: "45"
+
+    KRPvKRP:
+      wdl: all
 
 large:
   classes:
@@ -246,7 +248,8 @@ large:
         ab: "22"
 
     KNPPvKN:
-      wdl: all
+      wdl:
+        aa ab ac ad ae af ag ah bb bc bd be bf bg cc cd ce cf de: all
 
     KNPPvKR:
       wdl:
@@ -284,6 +287,3 @@ large:
     KRPvKNP:
       wdl:
         aa ab ac bb cc dd: "22"
-
-    KRPvKRP:
-      wdl: all

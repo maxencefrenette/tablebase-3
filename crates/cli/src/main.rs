@@ -229,7 +229,7 @@ The default is up to four jobs. Use a release build.";
             } else {
                 let four = stage.join("4man.wdl");
                 let five = stage.join("5man.wdl");
-                tablebase_3::generate_four().save(&four)?;
+                tablebase_3::generate_four(jobs)?.save(&four)?;
                 tablebase_3::generate_five(&four, &five, jobs, &plan)?;
                 five
             };
@@ -247,7 +247,7 @@ The default is up to four jobs. Use a release build.";
         });
     }
     let base = dir.join("4man.wdl");
-    publish(&base, |path| tablebase_3::generate_four().save(path))?;
+    publish(&base, |path| tablebase_3::generate_four(jobs)?.save(path))?;
     if max_men == 5 {
         publish(&archive, |path| {
             tablebase_3::generate_five(

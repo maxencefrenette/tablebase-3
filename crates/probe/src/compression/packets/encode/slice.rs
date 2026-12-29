@@ -100,19 +100,23 @@ pub fn encode(rows: impl Fn(usize) -> [Row; 64]) -> io::Result<Staged> {
     }
     // The first sample prices plain rows and their transposes. Refine
     // those estimates on the orientations the encoder actually chooses.
-    let pilot = Prices::learn(sample);
-    let mut sample = Histogram::new(MODELS);
-    for i in (0..COUNT).step_by(5) {
-        block.0.clear();
-        tokenize(
-            &mut block,
-            &mut scratch,
-            masks(&rows(i), true),
-            Some(&pilot),
-        );
-        sample.add(&block.0);
+    // Reprice the same subset as its preferred row references settle.
+    // Only the final pass needs to visit every packet.
+    let mut prices = Prices::learn(sample);
+    for _ in 0..3 {
+        let mut sample = Histogram::new(MODELS);
+        for i in (0..COUNT).step_by(5) {
+            block.0.clear();
+            tokenize(
+                &mut block,
+                &mut scratch,
+                masks(&rows(i), true),
+                Some(&prices),
+            );
+            sample.add(&block.0);
+        }
+        prices = Prices::learn(sample);
     }
-    let prices = Prices::learn(sample);
     let mut freq = Histogram::new(MODELS);
     let mut tokens = Tokens::default();
     let mut packets = Vec::with_capacity(COUNT);
@@ -125,7 +129,11 @@ pub fn encode(rows: impl Fn(usize) -> [Row; 64]) -> io::Result<Staged> {
             masks(&input, false),
             Some(&prices),
         );
-        if cost > 96 {
+        if cost > 96
+            && input
+                .iter()
+                .any(|r| r.winning_capture & r.win != 0 || r.drawing_capture & r.draw != 0)
+        {
             block.0.clear();
             let (flags, discounted) =
                 tokenize(&mut block, &mut scratch, masks(&input, true), Some(&prices));

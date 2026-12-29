@@ -50,11 +50,18 @@ impl Histogram {
             while used != TOTAL as u32 {
                 let add = used < TOTAL as u32;
                 let i = (0..256)
-                    .filter(|&i| add || frequencies[i] > 1)
+                    .filter(|&i| model[i] != 0 && (add || frequencies[i] > 1))
                     .max_by_key(|&i| {
-                        let delta = i64::from(model[i]) * TOTAL as i64
-                            - i64::from(frequencies[i]) * sum as i64;
-                        if add { delta } else { -delta }
+                        // Price one more (or less) slot by the change in
+                        // encoded length, n * log((f + 1) / f). Use the
+                        // midpoint slope so ties are reproducible in integers.
+                        let f = i64::from(frequencies[i]);
+                        let weight = i64::from(model[i]) << 31;
+                        if add {
+                            weight / (2 * f + 1)
+                        } else {
+                            -weight / (2 * f - 1)
+                        }
                     })
                     .unwrap();
                 if add {
@@ -175,29 +182,47 @@ impl Prices {
     }
 }
 
+// Collapse each nonempty rank into its low bit, without crossing a rank
+// boundary in any of the eight bits we keep.
+fn rank_flags(mut x: u64) -> u64 {
+    x |= x >> 1;
+    x |= x >> 2;
+    x |= x >> 4;
+    x & 0x0101_0101_0101_0101
+}
+
+fn changed_ranks(mask: u64) -> u8 {
+    // Gather the flags into the high byte, a1 in the least significant bit.
+    (rank_flags(mask).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
 // One or two changed squares have short codes. For larger differences,
 // send the affected ranks, followed by their eight-bit file patterns.
-fn changes(mask: u64, reference: u8, square: u8, mut emit: impl FnMut(u8, u8)) {
+// Pricing can stop as soon as this candidate cannot beat the incumbent.
+fn changes(mask: u64, reference: u8, square: u8, mut emit: impl FnMut(u8, u8) -> bool) {
     let model = row::change(reference);
     match mask.count_ones() {
-        1 => emit(model, mask.trailing_zeros() as u8 ^ square),
+        1 => {
+            emit(model, mask.trailing_zeros() as u8 ^ square);
+        }
         2 => {
             let first = mask.trailing_zeros() as u8;
             let gap = 63 - mask.leading_zeros() as u8 - first;
-            emit(model, 63 + gap);
-            emit(row::PAIR_START, first ^ square);
+            if emit(model, 63 + gap) {
+                emit(row::PAIR_START, first ^ square);
+            }
         }
         _ => {
-            emit(model, 127);
-            let mut ranks = 0u8;
-            for (i, byte) in mask.to_le_bytes().iter().enumerate() {
-                ranks |= u8::from(*byte != 0) << i;
+            let mut ranks = changed_ranks(mask);
+            if !emit(model, 127) || !emit(row::ranks(reference), ranks) {
+                return;
             }
-            emit(row::ranks(reference), ranks);
             let mut prev = 0;
             while ranks != 0 {
                 let byte = (mask >> (8 * ranks.trailing_zeros())) as u8;
-                emit(row::byte(prev, ranks, true), prev ^ byte);
+                if !emit(row::byte(prev, ranks, true), prev ^ byte) {
+                    break;
+                }
                 prev = byte;
                 ranks &= ranks - 1;
             }
@@ -253,7 +278,10 @@ impl Run {
                     return;
                 }
                 if change != 0 {
-                    changes(change, code, i as u8, |m, v| cost += p.get(m, v));
+                    changes(change, code, i as u8, |m, v| {
+                        cost += p.get(m, v);
+                        cost < best.bits
+                    });
                 }
                 cost
             } else {
@@ -375,7 +403,8 @@ impl Tokens {
             self.emit(row::instruction(path[i].next, i), node.op);
             if node.change != 0 {
                 changes(node.change, node.op - row::XOR, i as u8, |m, v| {
-                    self.emit(m, v)
+                    self.emit(m, v);
+                    true
                 });
             }
             if end > i + 1 {
@@ -393,14 +422,8 @@ fn change_cost(x: u64) -> u32 {
         1 => 15,
         2 => 25,
         n => {
-            fn ranks(mut x: u64) -> u64 {
-                x |= x >> 1;
-                x |= x >> 2;
-                x |= x >> 4;
-                x & 0x0101_0101_0101_0101
-            }
-            let used = ranks(x);
-            let edges = used & ranks(x ^ (x >> 8));
+            let used = rank_flags(x);
+            let edges = used & rank_flags(x ^ (x >> 8));
             17 + 4 * used.count_ones() + 7 * edges.count_ones() + n.min(18)
         }
     }
@@ -832,6 +855,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_mask_preserves_every_rank_subset() {
+        for subset in 0..=u8::MAX {
+            for file in 0..8 {
+                let board = (0..8).fold(0u64, |bits, rank| {
+                    bits | (u64::from(subset >> rank & 1) << (rank * 8 + file))
+                });
+                assert_eq!(changed_ranks(board), subset);
+            }
+        }
+    }
 
     #[test]
     fn short_states_and_renormalization_match_the_decoder_format() {

@@ -2,6 +2,14 @@ use shakmaty::{CastlingMode, Chess, Color::*, Position, Role::*, Setup, Square, 
 use tablebase_3::{Tablebase, Wdl::*};
 
 #[test]
+fn rejects_zero_generation_workers() {
+    assert!(matches!(
+        tablebase_3::generate_four(0),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput
+    ));
+}
+
+#[test]
 fn round_trip() {
     let path = std::env::temp_dir().join(format!("tb3-{}.wdl", std::process::id()));
     tablebase_3::generate().save(&path).unwrap();
@@ -119,7 +127,7 @@ fn exhaustive() {
 #[ignore = "generates all four-man tables, run in release mode"]
 fn four_man_round_trip() {
     let path = std::env::temp_dir().join(format!("tb4-{}.wdl", std::process::id()));
-    tablebase_3::generate_four().save(&path).unwrap();
+    tablebase_3::generate_four(1).unwrap().save(&path).unwrap();
     let tb = Tablebase::load(&path).unwrap();
     // Even with distances, the compressed file should beat the old WDL-only layout.
     let mut bytes = std::fs::read(&path).unwrap();

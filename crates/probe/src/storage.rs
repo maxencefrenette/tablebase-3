@@ -440,7 +440,10 @@ impl Tablebase {
             visit(&material_name(&t.pieces), w, d);
         }
     }
-    pub(crate) fn clear_memos(&self) {
+
+    /// Forget individual WDL and winning-distance answers. Retain mapped
+    /// tables, entropy models and partially decoded packets between searches.
+    pub fn clear_memos(&self) {
         for entry in self.wdl.0.iter().chain(&self.wins.0) {
             entry.store(0, Ordering::Relaxed)
         }

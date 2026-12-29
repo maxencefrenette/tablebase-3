@@ -21,8 +21,8 @@
 <rect x="236" y="111.765" width="48" height="180.235" fill="#440154"><title>small · 102B cumulative (56.182%)</title></rect>
 <rect x="236" y="104.253" width="48" height="7.512" fill="#21918c"><title>medium · 181B cumulative (100.000%)</title></rect>
 <text x="260" y="319" text-anchor="middle" font-size="14">5-man</text>
-<rect x="316" y="112.252" width="48" height="179.748" fill="#21918c"><title>medium · 98.1B cumulative (0.420%)</title></rect>
-<rect x="316" y="99.402" width="48" height="12.850" fill="#fde725"><title>large · 263B cumulative (1.126%)</title></rect>
+<rect x="316" y="107.421" width="48" height="184.579" fill="#21918c"><title>medium · 142B cumulative (0.608%)</title></rect>
+<rect x="316" y="99.319" width="48" height="8.103" fill="#fde725"><title>large · 265B cumulative (1.133%)</title></rect>
 <text x="340" y="319" text-anchor="middle" font-size="14">6-man</text>
 <text x="420" y="319" text-anchor="middle" font-size="14">7-men</text>
 </g>

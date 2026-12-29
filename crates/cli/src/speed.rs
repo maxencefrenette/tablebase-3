@@ -14,6 +14,7 @@ const HELP: &str =
 Default: capture ordered Stockfish calls from up to eight book games, or 128
 sampled roots with --table. Searches use 10 ms per move. --probes caps the
 trace at N calls (default one million). Replay the same calls on both readers.
+Each pass starts with empty answer caches and keeps decoded packets warm.
 --random samples N independent legal boards. Loading and capture are excluded.";
 
 fn measure(tb: &Tablebase, batch: &[Input], dtz: bool) -> f64 {
@@ -90,6 +91,12 @@ pub fn run(args: &[String], default: &Path) -> Result<()> {
         }
         let [cur, prev] = &mut times;
         for (pass, (a, b)) in cur.iter_mut().zip(prev).enumerate() {
+            // Reuse within a search is real. Reuse from the verification
+            // loop or a previous pass over the same positions is not.
+            tb.clear_memos();
+            if let Some(base) = &old {
+                base.clear_memos();
+            }
             let elapsed = [a, b];
             for (i, block) in inputs.chunks(2048).enumerate() {
                 let first = (pass + i) % 2;
@@ -107,7 +114,7 @@ pub fn run(args: &[String], default: &Path) -> Result<()> {
         a[2] / n as f64
     });
     println!(
-        "{} | {} | {n} probes | {hits} hits | median of 5 warm passes {cur:.1} ns/probe | {:.2} M probes/s",
+        "{} | {} | {n} probes | {hits} hits | median of 5 passes (answer caches reset) {cur:.1} ns/probe | {:.2} M probes/s",
         if trace { "Stockfish" } else { "random" },
         if dtz { "DTZ" } else { "WDL" },
         1000. / cur

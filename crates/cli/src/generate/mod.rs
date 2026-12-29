@@ -111,15 +111,25 @@ where
     Ok(())
 }
 
-pub fn generate_four() -> Tablebase {
+fn validate_jobs(jobs: usize) -> io::Result<()> {
+    if jobs == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "jobs must be positive",
+        ));
+    }
+    Ok(())
+}
+
+pub fn generate_four(jobs: usize) -> io::Result<Tablebase> {
+    validate_jobs(jobs)?;
     let tb = sliders::sliders(true);
     let mut records = tb.records().to_vec();
-    generate_classes(&Material::<2>::classes(), &tb, 4, None, |section| {
+    generate_classes(&Material::<2>::classes(), &tb, jobs, None, |section| {
         records.extend(section);
         Ok(())
-    })
-    .expect("encode base classes");
-    Tablebase::from_records(records).expect("generated valid classes")
+    })?;
+    Tablebase::from_records(records)
 }
 
 /// Write the four-man base and all five-man material classes. Only
@@ -131,12 +141,7 @@ pub fn generate_five(
     jobs: usize,
     plan: &crate::config::Plan,
 ) -> io::Result<()> {
-    if jobs == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "jobs must be positive",
-        ));
-    }
+    validate_jobs(jobs)?;
     let tb = Tablebase::load(base)?;
     let mut out = format::Writer::new(File::create_new(path)?)?;
     out.append(tb.records())?;
