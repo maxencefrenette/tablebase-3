@@ -113,7 +113,8 @@ pub(super) fn local_distances<const N: usize>(mat: Material<N>) -> bool {
     const LOCAL: &[&str] = &[
         "KBBvKN", "KBBvKP", "KBBvKQ", "KBNvKQ", "KBPvKB", "KBPvKN", "KBPvKP", "KNNvKP", "KNNvKQ",
         "KNPvKB", "KNPvKP", "KNPvKR", "KPPvKQ", "KPPvKR", "KQPvKP", "KQRvKR", "KRBvKB", "KRBvKN",
-        "KRBvKQ", "KRNvKQ", "KRPvKB", "KRPvKP", "KRPvKQ", "KRPvKR", "KRRvKR",
+        "KRBvKQ", "KRNvKB", "KRNvKN", "KRNvKQ", "KRPvKB", "KRPvKN", "KRPvKP", "KRPvKQ", "KRPvKR",
+        "KRRvKR",
     ];
     LOCAL.contains(&mat.name().as_str())
 }
@@ -126,7 +127,8 @@ fn tile_budget<const N: usize>(mat: Material<N>) -> u32 {
             .iter()
             .any(|p| p.color == color && matches!(p.role, Rook | Queen))
     };
-    if mat.pieces().contains(&Pawn.of(Black)) || matches!(mat.name().as_str(), "KRPvKB" | "KRPvKQ")
+    if mat.pieces().contains(&Pawn.of(Black))
+        || matches!(mat.name().as_str(), "KRPvKB" | "KRPvKN" | "KRPvKQ")
     {
         1536
     } else if major(White) && major(Black) || mat.pieces().contains(&Rook.of(White)) {

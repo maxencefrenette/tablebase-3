@@ -1,12 +1,14 @@
-//! Fix two pawns. A row holds the 64 black king locations for fixed squares
-//! of the white and black officers and the white king, in that order.
+//! Fix all N pawns. A row holds the 64 black king locations for fixed squares
+//! of the remaining officers (white first) and the white king, in that order.
 //! Captures leave the class. Pawn pushes lead only to earlier slices.
 //! The remaining edges are reversible and can be processed 64 at a time.
 
 use shakmaty::{Bitboard, Board, Color, Color::*, Piece, Role, Role::*, Square, attacks};
 use tablebase_probe::{Tablebase, Wdl};
 
-pub(super) const ROWS: usize = 64 * 64 * 64;
+pub(super) const fn rows<const N: usize>() -> usize {
+    1 << (6 * (5 - N))
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Value {
@@ -26,13 +28,13 @@ pub(super) type Boundary = [[Vec<u64>; 2]; 2];
 pub(super) type Slice = [Vec<Row>; 2];
 
 #[derive(Clone, Copy)]
-pub(super) struct Fixed {
-    pub pieces: [Piece; 2],
-    pub squares: [Square; 2],
-    pub mobile: [Role; 2],
+pub(super) struct Fixed<const N: usize> {
+    pub pieces: [Piece; N],
+    pub squares: [Square; N],
+    pub mobile: [Option<Role>; 2],
 }
 
-impl Fixed {
+impl<const N: usize> Fixed<N> {
     pub fn board(self) -> Board {
         let mut b = Board::empty();
         for (s, p) in self.squares.into_iter().zip(self.pieces) {
@@ -40,10 +42,24 @@ impl Fixed {
         }
         b
     }
+
+    pub fn place(self, b: &mut Board, i: usize) {
+        let [a, d, wk] = squares::<N>(i);
+        if let Some(role) = self.mobile[0] {
+            b.set_piece_at(a, role.of(White));
+        }
+        if let Some(role) = self.mobile[1] {
+            b.set_piece_at(d, role.of(Black));
+        }
+        b.set_piece_at(wk, King.of(White));
+    }
 }
 
-pub(super) fn squares(i: usize) -> [Square; 3] {
-    [i >> 12, (i >> 6) & 63, i & 63].map(|x| Square::new(x as u32))
+// With one officer both candidates coincide. With no officers both
+// coincide with the white king. This preserves occupancy in quiet().
+fn squares<const N: usize>(i: usize) -> [Square; 3] {
+    let last = if N == 4 { i } else { (i >> 6) & 63 };
+    [i >> (6 * (4 - N)), last, i & 63].map(|x| Square::new(x as u32))
 }
 
 // A black king may interpose on a line to the white king. It cannot
@@ -80,7 +96,7 @@ impl Child {
     }
 }
 
-fn probe(tb: &Tablebase, b: &Board, bk: Square, side: Color) -> Wdl {
+fn probe(tb: &Tablebase, b: &Board, bk: Square, side: Color) -> Option<Wdl> {
     tb.probe_wdl_stockfish(
         b.white().0,
         (b.black() | bk).0,
@@ -93,10 +109,52 @@ fn probe(tb: &Tablebase, b: &Board, bk: Square, side: Color) -> Wdl {
         i32::from(side == Black),
         64,
     )
-    .expect("missing capture dependency")
+    .ok()
 }
 
-// For a fixed pawn pair most captures lead to the same small set of
+/// The side promoting in a four-pawn ending can choose a mobile queen.
+/// A known queen ending bounds the defender's best result. The
+/// other bound still allows all underpromotions. Tighten only unsettled
+/// squares, after the restricted game has passed its own move checks.
+pub(super) fn refine_promotion<const N: usize>(tb: &Tablebase, fixed: Fixed<N>, data: &mut Slice) {
+    if N != 4 || tb.max_pieces() < 6 {
+        return;
+    }
+    let Some(queen) = fixed.pieces.iter().find(|p| p.role == Queen) else {
+        return;
+    };
+    let defender = !queen.color;
+    let side = usize::from(defender == Black);
+    let board = fixed.board();
+    for (i, row) in data[side].iter_mut().enumerate() {
+        let lower = row.value[1 - side];
+        let upper = &mut row.value[side];
+        let unresolved = (upper.win ^ lower.win) | (upper.loss ^ lower.loss);
+        if unresolved == 0 {
+            continue;
+        }
+        let mut b = board.clone();
+        fixed.place(&mut b, i);
+        for bk in Bitboard(unresolved) {
+            let bit = 1 << bk.to_usize();
+            match probe(tb, &b, bk, defender) {
+                Some(Wdl::Loss) => {
+                    assert_ne!(lower.loss & bit, 0);
+                    upper.loss |= bit;
+                    upper.win &= !bit;
+                }
+                Some(Wdl::Draw) => {
+                    assert_eq!(lower.win & bit, 0);
+                    upper.win &= !bit;
+                }
+                Some(Wdl::Win) => assert_ne!(upper.win & bit, 0),
+                None => (),
+            }
+        }
+    }
+}
+
+// For fixed pawns most captures lead to the same small set of
 // five-man rows, regardless of the location from which the capturer came.
 pub(super) struct Oracle<'a> {
     tb: &'a Tablebase,
@@ -125,7 +183,10 @@ impl<'a> Oracle<'a> {
         }
         let mut c = Child::default();
         for bk in Bitboard(legal(b)[usize::from(turn == Black)]) {
-            c.add(1 << bk.to_usize(), probe(self.tb, b, bk, turn))
+            c.add(
+                1 << bk.to_usize(),
+                probe(self.tb, b, bk, turn).expect("missing capture dependency"),
+            )
         }
         *slot = (key, c);
         c
@@ -139,7 +200,10 @@ impl<'a> Oracle<'a> {
                 if bits != 0 && b.attacks_to(to, White, b.occupied()).is_empty() {
                     let mut child = b.clone();
                     child.discard_piece_at(to);
-                    out.add(bits, probe(self.tb, &child, to, White));
+                    out.add(
+                        bits,
+                        probe(self.tb, &child, to, White).expect("missing capture dependency"),
+                    );
                 }
             }
             for from in b.attacks_to(to, turn, b.occupied()) {
@@ -189,10 +253,17 @@ fn expand(x: u64) -> u64 {
 }
 
 #[inline]
-fn quiet<const BLACK: bool>(fixed: Fixed, i: usize, next: &[Reach]) -> Reach {
-    let [a, b, k] = squares(i);
-    let occ = Bitboard::from_square(a) | b | k | fixed.squares[0] | fixed.squares[1];
-    let (from, shift, side) = if BLACK { (b, 6, Black) } else { (a, 12, White) };
+fn quiet<const BLACK: bool, const N: usize>(fixed: Fixed<N>, i: usize, next: &[Reach]) -> Reach {
+    let [a, b, k] = squares::<N>(i);
+    let mut occ = Bitboard::from_square(a) | b | k;
+    for sq in fixed.squares {
+        occ |= sq;
+    }
+    let (from, shift, side) = if BLACK {
+        (b, 6, Black)
+    } else {
+        (a, 6 * (4 - N), White)
+    };
     let mut reach = Reach::default();
     if BLACK {
         let r = next[i];
@@ -203,7 +274,10 @@ fn quiet<const BLACK: bool>(fixed: Fixed, i: usize, next: &[Reach]) -> Reach {
             reach.include(next[(i & !63) | dest.to_usize()], !0);
         }
     }
-    let piece = fixed.mobile[usize::from(BLACK)].of(side);
+    let Some(role) = fixed.mobile[usize::from(BLACK)] else {
+        return reach;
+    };
+    let piece = role.of(side);
     for dest in attacks::attacks(from, piece, occ) & !occ {
         let j = i ^ ((from.to_usize() ^ dest.to_usize()) << shift);
         // A black king between a slider and its destination blocks the
@@ -220,7 +294,7 @@ pub(super) struct Push<'a> {
     pub to: Square,
     pub side: usize,
     pub between: u64,
-    pub ep: Option<(Square, Square)>,
+    pub ep: Option<(Bitboard, Square)>,
     pub child: Option<&'a [Row]>,
 }
 
@@ -257,12 +331,17 @@ impl Push<'_> {
             return;
         }
         let mut extra = Child::default();
-        if let Some((pawn, sq)) = self.ep {
-            let mut b = row.clone();
-            b.discard_piece_at(self.from);
-            b.discard_piece_at(pawn);
-            b.set_piece_at(sq, Pawn.of(!mover));
-            extra = oracle.capture(&b, mover);
+        if let Some((pawns, sq)) = self.ep {
+            for pawn in pawns {
+                let mut b = row.clone();
+                b.discard_piece_at(self.from);
+                b.discard_piece_at(pawn);
+                b.set_piece_at(sq, Pawn.of(!mover));
+                let reply = oracle.capture(&b, mover);
+                extra.legal |= reply.legal;
+                extra.win |= reply.win;
+                extra.draw |= reply.draw;
+            }
         }
         for (e, v) in exits.iter_mut().zip(child.value) {
             let win = v.win | extra.win;
@@ -280,21 +359,21 @@ struct Seed {
     can_lose: u64,
 }
 
-fn advance<const BLACK: bool>(
-    fixed: Fixed,
+fn advance<const BLACK: bool, const N: usize>(
+    fixed: Fixed<N>,
     base: &[Seed],
     child: &[Reach],
     old: &[Reach],
     out: &mut [Reach],
 ) -> bool {
     let mut changed = false;
-    for i in 0..ROWS {
+    for i in 0..rows::<N>() {
         let prev = old[i];
         if prev.nonwin == prev.loss {
             out[i] = prev;
             continue;
         }
-        let r = quiet::<BLACK>(fixed, i, child);
+        let r = quiet::<BLACK, N>(fixed, i, child);
         let new = Reach {
             loss: base[i].can_lose & !r.nonwin,
             nonwin: prev.nonwin & !(base[i].win | r.loss),
@@ -317,18 +396,18 @@ fn terminal_candidates(valid: [u64; 2], side: usize, exits: u64, owner: Option<u
 // The two worlds award every unresolved exit to White and Black,
 // respectively. Agreement certifies the exact WDL. Monotonicity of
 // minimax suffices even with cycles because each wave has a ply bound.
-pub(super) fn solve(
+pub(super) fn solve<const N: usize>(
     oracle: &mut Oracle,
-    fixed: Fixed,
+    fixed: Fixed<N>,
     pushes: &[Push],
     mut distances: Option<&mut super::Distances>,
 ) -> (Slice, Boundary) {
     let mut boundary: Boundary = std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
-    let mut data: Slice = std::array::from_fn(|_| vec![Row::default(); ROWS]);
-    let mut old: [Vec<Reach>; 2] = std::array::from_fn(|_| vec![Reach::default(); ROWS]);
+    let mut data: Slice = std::array::from_fn(|_| vec![Row::default(); rows::<N>()]);
+    let mut old: [Vec<Reach>; 2] = std::array::from_fn(|_| vec![Reach::default(); rows::<N>()]);
     let mut next = old.clone();
     let mut seeds: [[Vec<Seed>; 2]; 2] =
-        std::array::from_fn(|_| std::array::from_fn(|_| vec![Seed::default(); ROWS]));
+        std::array::from_fn(|_| std::array::from_fn(|_| vec![Seed::default(); rows::<N>()]));
     let board = fixed.board();
     // An auxiliary promotion slice keeps the new queen immobile except
     // for captures. A missing quiet queen move must never create a
@@ -338,12 +417,9 @@ pub(super) fn solve(
     let queen = fixed.pieces.iter().position(|p| p.role == Queen);
     let owner = queen.map(|j| usize::from(fixed.pieces[j].color == Black));
     let mut different = false;
-    for i in 0..ROWS {
-        let [a, b, k] = squares(i);
+    for i in 0..rows::<N>() {
         let mut row = board.clone();
-        row.set_piece_at(a, fixed.mobile[0].of(White));
-        row.set_piece_at(b, fixed.mobile[1].of(Black));
-        row.set_piece_at(k, King.of(White));
+        fixed.place(&mut row, i);
         if row.occupied().count() != 5 {
             continue;
         }
@@ -379,14 +455,14 @@ pub(super) fn solve(
         }
     }
     for s in 0..2 {
-        for i in 0..ROWS {
+        for i in 0..rows::<N>() {
             if data[s][i].terminal == 0 {
                 continue;
             }
             let reach = if s == 0 {
-                quiet::<false>(fixed, i, &old[1])
+                quiet::<false, N>(fixed, i, &old[1])
             } else {
-                quiet::<true>(fixed, i, &old[0])
+                quiet::<true, N>(fixed, i, &old[0])
             };
             let terminal = data[s][i].terminal & !reach.nonwin;
             data[s][i].terminal = terminal;
@@ -403,7 +479,7 @@ pub(super) fn solve(
         }
         if w == 1 && owner.is_none() {
             for s in 0..2 {
-                for i in 0..ROWS {
+                for i in 0..rows::<N>() {
                     let r = &data[s][i];
                     old[s][i] = Reach {
                         nonwin: r.valid,
@@ -414,8 +490,8 @@ pub(super) fn solve(
         }
         let base = &seeds[w];
         for d in 1..=100 {
-            let a = advance::<false>(fixed, &base[0], &old[1], &old[0], &mut next[0]);
-            let b = advance::<true>(fixed, &base[1], &old[0], &old[1], &mut next[1]);
+            let a = advance::<false, N>(fixed, &base[0], &old[1], &old[0], &mut next[0]);
+            let b = advance::<true, N>(fixed, &base[1], &old[0], &old[1], &mut next[1]);
             if let Some(ref mut dtz) = distances {
                 dtz.wave(
                     w,
@@ -444,7 +520,7 @@ pub(super) fn solve(
             }
         }
         for s in 0..2 {
-            for i in 0..ROWS {
+            for i in 0..rows::<N>() {
                 let line = &mut data[s][i];
                 line.value[w] = Value {
                     win: line.valid & !old[s][i].nonwin,
@@ -473,11 +549,8 @@ pub(super) fn solve(
             if line.valid == 0 {
                 continue;
             }
-            let [a, b, k] = squares(i);
             let mut row = board.clone();
-            row.set_piece_at(a, fixed.mobile[0].of(White));
-            row.set_piece_at(b, fixed.mobile[1].of(Black));
-            row.set_piece_at(k, King.of(White));
+            fixed.place(&mut row, i);
             let mut win = line.captures.win;
             let mut save = win | line.captures.loss;
             for role in [Rook, Bishop, Knight] {
@@ -502,6 +575,72 @@ pub(super) fn solve(
 mod tests {
     use super::*;
     use shakmaty::{CastlingMode, Chess, Position, fen::Fen};
+
+    #[test]
+    fn queen_probe_only_tightens_the_defenders_bound() {
+        use shakmaty::Square::*;
+        use tablebase_probe::{BYTES, compression::slices, format};
+
+        // A synthetic KQPvKPP packet with a different answer at each
+        // square. The fourth square is unknown, even after promotion.
+        let bit = |sq: Square| 1u64 << sq.to_usize();
+        let valid = bit(E7) | bit(F7) | bit(G7) | bit(F6);
+        let family = slices::Family {
+            mobile: [None, Some(Queen)],
+            white_pawns: 2,
+        };
+        let layer = family
+            .encode(|i| {
+                let mut rows = [slices::Row::default(); 64];
+                if i == 2 * ((D7.to_usize() - 8) * 64 + C1.to_usize()) {
+                    rows[E4.to_usize()] = slices::Row {
+                        valid,
+                        win: bit(F7),
+                        loss: bit(G7),
+                        draw: bit(E7),
+                        ..Default::default()
+                    };
+                }
+                rows
+            })
+            .unwrap();
+        let book = slices::Codebook::train(std::iter::once(&layer)).unwrap();
+        let payload = slices::pack(vec![([A4, B4], book.write(&layer, true).unwrap())]).unwrap();
+        let fixed = Fixed {
+            pieces: [
+                Pawn.of(White),
+                Pawn.of(White),
+                Pawn.of(Black),
+                Queen.of(Black),
+            ],
+            squares: [A4, B4, D7, C1],
+            mobile: [None; 2],
+        };
+        let m = tablebase_probe::material::Material::new(fixed.pieces);
+        let mut records = Tablebase::from_sliders(&[0; BYTES], None)
+            .records()
+            .to_vec();
+        records.extend(format::record(m.key(), format::Kind::Slices, &payload));
+        let tb = Tablebase::from_records(records).unwrap();
+        let mut data: Slice = std::array::from_fn(|_| vec![Row::default(); 64]);
+        let lower = Value {
+            win: 0,
+            loss: valid,
+        };
+        data[0][E4.to_usize()].value = [
+            Value {
+                win: valid,
+                loss: 0,
+            },
+            lower,
+        ];
+        refine_promotion(&tb, fixed, &mut data);
+        let [upper, unchanged] = data[0][E4.to_usize()].value;
+        assert_eq!(upper.win, bit(F7) | bit(F6));
+        assert_eq!(upper.loss, bit(G7));
+        assert_eq!(unchanged, lower);
+    }
+
     // The promoted queen is deliberately immobile in the lower game.
     // That restriction must not artificially add one ply to a real mate.
     #[test]

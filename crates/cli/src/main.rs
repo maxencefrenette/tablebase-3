@@ -154,6 +154,10 @@ with selected distances. --six builds all three tiers with partial six-piece
 coverage, reusing the five-piece base if available. Use --six --fresh to
 rebuild every tier after a compression change. --tiers redistributes existing
 records without solving. Each solver job can use around 2 GiB.
+Six-piece pawn slices can span tiers. Assign disjoint file pairs to each
+tier or use 'wdl: remaining_files' to add all unassigned pairs. Earlier
+groups keep their rank limits. Four-pawn endings use any configured
+queen tables to resolve more promotions during generation.
 --max-men N generates through N pieces. At 6–10 it uses the slices and regions
 in config.yaml. Each region specifies one square list per piece in material order.
 Keep regions small. The solver holds all combinations for a class in memory.

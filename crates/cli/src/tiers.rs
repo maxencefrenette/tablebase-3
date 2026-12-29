@@ -72,7 +72,7 @@ pub fn validate_generation(plan: &Plan) -> Result<()> {
         targets.insert(t.key(), t);
     }
     for (name, c) in &plan.classes {
-        if c.slices.is_some() {
+        if !c.slices.is_empty() {
             let t = Target::from_pieces(&crate::positions::material(name)?)?;
             targets.insert(t.key(), t);
         }
@@ -144,11 +144,16 @@ fn allocation(
 }
 
 fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
-    plan.check_slices(tb)?;
+    use tablebase_probe::compression::slices;
+    let layers = plan.slice_layers(tb)?;
     let classes = classes(tb)?;
     let mut allocation = allocation(plan, &classes)?;
     // Use solver order, independent of the previous tier assignment. Moving
     // a class out and back must reproduce exactly the original layer hashes.
+    enum Section<'a> {
+        Record(&'a [u8]),
+        Slices(Vec<([shakmaty::Square; 2], &'a [u8])>),
+    }
     let mut sections: [BTreeMap<_, _>; 3] = Default::default();
     for data in tb.streams() {
         for record in format::records(data) {
@@ -161,7 +166,7 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
                     .filter(|c| c.regions.is_some())
                     .and_then(|c| c.wdl)
                     .ok_or_else(|| format!("missing region allocation for {name}"))?;
-                sections[layer].insert(((5, 0, r.key), false), &data[r.whole]);
+                sections[layer].insert(((5, 0, r.key), false), Section::Record(&data[r.whole]));
                 continue;
             }
             let order = match classes[&r.key] {
@@ -190,7 +195,25 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
                 }
                 placement.wdl
             };
-            if sections[layer].insert(key, &data[r.whole]).is_some() {
+            if r.kind == format::Kind::Slices {
+                // Move complete file groups, including their shared codebooks.
+                // Only the small placement directories need to be rebuilt.
+                for (pair, bytes) in slices::segments(&data[r.payload]) {
+                    let tier = layers.get(&(r.key, pair)).copied().unwrap_or(layer);
+                    let Section::Slices(parts) = sections[tier]
+                        .entry(key)
+                        .or_insert_with(|| Section::Slices(Vec::new()))
+                    else {
+                        return Err("conflicting material record".into());
+                    };
+                    parts.push((pair, bytes));
+                }
+                continue;
+            }
+            if sections[layer]
+                .insert(key, Section::Record(&data[r.whole]))
+                .is_some()
+            {
                 return Err("duplicate material record".into());
             }
         }
@@ -210,8 +233,19 @@ fn write(tb: &Tablebase, dir: &Path, plan: &Plan) -> Result<()> {
         if sections[i].is_empty() {
             return Err(format!("{layer} is empty, adjust the allocation").into());
         }
-        for &section in sections[i].values() {
-            writer.append(section)?;
+        for (((_, _, key), _), section) in std::mem::take(&mut sections[i]) {
+            match section {
+                Section::Record(record) => writer.append(record)?,
+                Section::Slices(parts) => {
+                    let payload = slices::pack(parts)?;
+                    writer.append(&format::record_header(
+                        key,
+                        format::Kind::Slices,
+                        payload.len(),
+                    ))?;
+                    writer.append(&payload)?;
+                }
+            }
         }
         parent = Some(writer.digest());
         writer.finish()?;
@@ -285,6 +319,7 @@ pub fn run(args: &[String], default: &Path, dir: &Path) -> Result<()> {
 Partition the active archive into nested layers without solving positions.
 Each tier in config.yaml lists its additions. Use pieces for three and four men,
 [wdl], [dtz] or [wdl, dtz] for five, and slices or regions for larger classes.
+Six-piece WDL can span tiers if each pawn-file pair appears in just one tier.
 Dependencies must already be available in the same tier or earlier.
 The combined limit is {} GB.",
         format::LIMIT_GB
@@ -399,15 +434,20 @@ mod tests {
     #[test]
     #[ignore = "requires complete five-piece coverage or the installed family"]
     fn nested_payloads_and_repacking() -> Result<()> {
-        fn fingerprints(path: &Path) -> Result<BTreeMap<(usize, u32), blake3::Hash>> {
+        fn fingerprints(path: &Path) -> Result<BTreeMap<(usize, u32, usize), blake3::Hash>> {
             let tb = Tablebase::load(path)?;
             let mut records = BTreeMap::new();
-            for data in tb.streams() {
+            for (layer, data) in tb.streams().enumerate() {
                 for r in format::records(data) {
                     let r = r?;
+                    let part = if r.kind == format::Kind::Slices {
+                        layer
+                    } else {
+                        0
+                    };
                     assert!(
                         records
-                            .insert((r.key, r.kind as u32), blake3::hash(&data[r.whole]))
+                            .insert((r.key, r.kind as u32, part), blake3::hash(&data[r.whole]))
                             .is_none()
                     );
                 }

@@ -544,14 +544,14 @@ mod tests {
 
     #[test]
     fn linear_weights_include_unused_budget() {
-        let sizes = [100_000_000, 500_000_000, 2_000_000_000];
+        let sizes = [format::LIMIT / 20, format::LIMIT / 4, format::LIMIT];
         assert!(validate_sizes(sizes).is_ok());
         assert!(validate_sizes([sizes[0], sizes[1], sizes[2] + 1]).is_err());
         assert_eq!(auc(sizes, [1., 0., 0.]), 0.125);
         assert_eq!(auc(sizes, [0., 1., 0.]), 0.475);
         assert_eq!(auc(sizes, [0., 0., 1.]), 0.375);
         assert_eq!(
-            auc([100_000_000, 500_000_000, 900_000_000], [0., 0., 1.]),
+            auc([sizes[0], sizes[1], 9 * format::LIMIT / 20], [0., 0., 1.]),
             0.65
         );
         assert_eq!(auc(sizes, [0., -2., 0.]), -0.95);
@@ -566,11 +566,11 @@ mod tests {
             seed: 4,
             skip: 0,
             pairs: 4,
-            sizes: [100_000_000, 500_000_000, 2_000_000_000],
+            sizes: [format::LIMIT / 20, format::LIMIT / 4, format::LIMIT],
             hashes: NAMES.map(str::to_string),
         };
         let mut old = run.clone();
-        old.sizes[0] = 200_000_000;
+        old.sizes[0] = format::LIMIT / 10;
         let data: Vec<_> = (0..4)
             .map(|id| Opening {
                 id,
@@ -609,7 +609,11 @@ mod tests {
 
     #[test]
     fn paired_resampling_preserves_identical_tiers() {
-        let sizes = [100_000_000, 500_000_000, 900_000_000];
+        let sizes = [
+            format::LIMIT / 20,
+            format::LIMIT / 4,
+            9 * format::LIMIT / 20,
+        ];
         let e = estimate(sizes, &[[1; 3], [2; 3], [3; 3], [3; 3]]).unwrap();
         for i in 0..3 {
             assert_eq!(e[i].ci, e[0].ci);

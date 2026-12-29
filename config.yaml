@@ -226,8 +226,11 @@ large:
     KQRvKQ: [dtz]
     KQRvKR: [dtz]
     KRBvKQ: [dtz]
+    KRNvKB: [dtz]
+    KRNvKN: [dtz]
     KRNvKQ: [dtz]
     KRPvKB: [dtz]
+    KRPvKN: [dtz]
     KRPvKP: [dtz]
 
     KBPPvKB:
@@ -238,9 +241,17 @@ large:
       wdl:
         ab: "22"
 
+    KBPPvKP:
+      wdl:
+        aa ab ac ad ae af ag ah bb bc bd be bf bg cc cd ce cf de: all
+
     KBPPvKR:
       wdl:
         ab: "22"
+
+    KBPvKPP:
+      wdl:
+        aa ab ac af ag ah bb bc: all
 
     KNPPvKB:
       wdl:
@@ -250,28 +261,76 @@ large:
       wdl:
         ab ac ag ah bc: all
 
+    KNPPvKP:
+      wdl:
+        aa ab ac ad ae af ag ah bb bc bd bf bg cd cf: all
+
     KNPPvKR:
       wdl:
         ab: "22"
+
+    KNPvKPP:
+      wdl:
+        aa ab ac ag ah bc: all
+
+    KPPPvKB:
+      wdl:
+        ab ac: all
+
+    KPPPvKN:
+      wdl:
+        ab ac bc: all
+
+    KPPPvKP:
+      wdl: all
+
+    KPPPvKQ:
+      wdl: all
+
+    KPPPvKR:
+      wdl:
+        aa ab ac ad af ag bc bf cd dd: all
+
+    KPPvKPP:
+      wdl: all
 
     KQPPvKN:
       wdl:
         ab: "33 42"
         bc: "34"
 
+    KQPPvKP:
+      wdl: all
+
     KQPPvKQ:
-      wdl:
-        ab ac ad ae af ag ah bb bc bd be bf bg cc cd ce cf: all
+      wdl: all
 
     KQPPvKR:
       wdl:
         ab ac bc: "33 42"
         ag: "43"
 
+    KQPvKPP:
+      wdl: all
+
     KQPvKQP:
       wdl:
-        aa ab af ag bb bf bg cc dd: "22"
+        aa bb cc dd: "22"
+        ab ac af ag ah bc bd be bf bg cf: all
+
+    KRPPvKP:
+      wdl: all
 
     KRPPvKQ:
       wdl:
         ab: "22"
+
+    KRPvKBP:
+      wdl: remaining_files
+
+    KRPvKNP:
+      wdl:
+        ad ae af ag ah ba bc bd be bf bg bh ca cb cd ce cf cg ch db: all
+
+    KRPvKPP:
+      wdl: all

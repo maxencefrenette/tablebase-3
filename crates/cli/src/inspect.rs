@@ -74,7 +74,7 @@ fn read(path: &Path) -> Result<(Sizes, usize)> {
                 Kind::Distances => row.dtz = n,
                 kind => {
                     row.codec = Some(kind);
-                    row.wdl = n;
+                    row.wdl += n;
                     if kind == Kind::Slider {
                         row.wdl = tablebase_probe::BYTES / 2;
                         row.dtz = n - row.wdl;
@@ -82,7 +82,7 @@ fn read(path: &Path) -> Result<(Sizes, usize)> {
                 }
             }
             if row.codec == Some(Kind::Slices) {
-                row.placements[usize::from(r.kind == Kind::Distances)] =
+                row.placements[usize::from(r.kind == Kind::Distances)] +=
                     tablebase_probe::compression::slices::placement_count(&stream[r.payload])?;
             }
         }

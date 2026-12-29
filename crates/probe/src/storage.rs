@@ -67,7 +67,7 @@ pub(crate) enum Representation {
     },
     Dense(dense::Dense),
     Packets(Box<Packets>),
-    Slices(Range<usize>, packets::slices::Table),
+    Slices(Box<packets::slices::Table>),
 }
 
 pub(crate) struct Table {
@@ -109,6 +109,8 @@ pub struct Tablebase {
     tables: Vec<Option<Table>>,
     pub(crate) sparse: std::collections::BTreeMap<usize, Range<usize>>,
     max: usize,
+    // Bit n is set when at least one slice class has n pawns.
+    pub(crate) slice_pawn_counts: u32,
     masks: Mutex<packets::Cache>,
     distances: Mutex<packets::dtz::Cache>,
     pub(crate) wins: Memo,
@@ -218,6 +220,7 @@ impl Tablebase {
         let triples = Material::<3>::classes();
         let mut sparse = std::collections::BTreeMap::new();
         let mut max = 3;
+        let mut slice_pawn_counts = 0;
         for record in source.chunks().flat_map(|(offset, data)| {
             format::records(data).map(move |r| {
                 r.map(|mut r| {
@@ -256,7 +259,7 @@ impl Tablebase {
             let entry = tables.get_mut(key).ok_or_else(invalid)?;
             if kind == Distances {
                 if let Some(Table {
-                    repr: Representation::Slices(_, p),
+                    repr: Representation::Slices(p),
                     ..
                 }) = entry
                 {
@@ -284,6 +287,15 @@ impl Tablebase {
                     packets::dtz::Distances::load(payload, slots / packet::SIDE)?,
                 ));
             } else {
+                if kind == Slices
+                    && let Some(Table {
+                        repr: Representation::Slices(p),
+                        ..
+                    }) = entry
+                {
+                    p.extend(range, payload)?;
+                    continue;
+                }
                 if entry.is_some() {
                     return Err(invalid());
                 }
@@ -311,9 +323,12 @@ impl Tablebase {
                         .into_iter()
                         .find(|m| m.key() == key)
                         .ok_or_else(invalid)?;
+                    slice_pawn_counts |= 1 << m.pawns();
                     (
                         m.with_kings(),
-                        Representation::Slices(range, packets::slices::Table::load(m, payload)?),
+                        Representation::Slices(Box::new(packets::slices::Table::load(
+                            m, range, payload,
+                        )?)),
                     )
                 } else if let Some(&mat) = pairs.iter().find(|m| m.key() == key) {
                     (
@@ -368,6 +383,7 @@ impl Tablebase {
             tables,
             sparse,
             max,
+            slice_pawn_counts,
             masks: Mutex::new(packets::Cache::new()),
             distances: Mutex::default(),
             wins: Memo::new(),
@@ -389,7 +405,7 @@ impl Tablebase {
             Representation::Pawn(cache) => cache.is_some(),
             Representation::Slider { plies, .. } => plies.is_some(),
             Representation::Packets(p) => p.losses.is_some(),
-            Representation::Slices(_, p) => p.distances.is_some(),
+            Representation::Slices(p) => p.distances.is_some(),
         })
     }
 
@@ -409,6 +425,7 @@ impl Tablebase {
             .collect()
     }
     /// Expose per-class payloads to benchmark coverage and change detection.
+    /// Split six-piece classes yield one WDL payload per layer, DTZ only once.
     pub fn visit_payloads(&self, mut visit: impl FnMut(&str, &[u8], Option<&[u8]>)) {
         for (&k, r) in &self.sparse {
             visit(
@@ -421,8 +438,13 @@ impl Tablebase {
             let expanded;
             let (w, d): (&[u8], Option<&[u8]>) = match &t.repr {
                 Representation::Draw => (&[], None),
-                Representation::Slices(r, p) => {
-                    (self.bytes(r), p.distances.as_ref().map(|d| self.bytes(d)))
+                Representation::Slices(p) => {
+                    let name = material_name(&t.pieces);
+                    let mut distances = p.distances.as_ref().map(|d| self.bytes(d));
+                    for r in &p.wdl {
+                        visit(&name, self.bytes(r), distances.take());
+                    }
+                    continue;
                 }
                 Representation::Pawn(c) => (&[], c.as_ref().map(|_| &[][..])),
                 Representation::Slider { bits, plies } => {
@@ -476,7 +498,7 @@ impl Tablebase {
     pub(super) fn slice_distance(&self, board: &Board, turn: Color) -> Option<u8> {
         let key = packets::slices::material(board)?;
         let table = self.tables.get(key)?.as_ref()?;
-        let Representation::Slices(_, p) = &table.repr else {
+        let Representation::Slices(p) = &table.repr else {
             return None;
         };
         p.distance(
@@ -499,7 +521,7 @@ impl Tablebase {
             let key = packets::slices::material(board)?;
             let t = self.tables.get(key)?.as_ref()?;
             return match &t.repr {
-                Representation::Slices(r, p) => p.lookup(self, self.bytes(r), board, turn),
+                Representation::Slices(p) => p.lookup(self, board, turn),
                 _ => None,
             };
         }

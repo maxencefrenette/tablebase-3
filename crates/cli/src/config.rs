@@ -61,7 +61,7 @@ struct Family {
 pub struct Class {
     pub wdl: Option<usize>,
     pub dtz: Option<usize>,
-    pub slices: Option<Slices>,
+    pub slices: BTreeMap<usize, Slices>,
     pub colors: Option<Distances>,
     pub regions: Option<Vec<Vec<String>>>,
 }
@@ -121,8 +121,14 @@ impl TryFrom<Family> for Plan {
                                 return Err(format!("expected pawn slices for {name}"));
                             }
                             if let Some(s) = p.wdl {
-                                add(Record::Wdl)?;
-                                c.slices = Some(s)
+                                // Each tier can add disjoint pawn-file groups. Dependencies
+                                // must be present when the first group becomes available.
+                                if c.regions.is_some() {
+                                    return Err(format!(
+                                        "cannot mix regions with slices for {name}"
+                                    ));
+                                }
+                                c.slices.insert(i, s);
                             }
                             if let Some(d) = p.dtz {
                                 if d.dark.trim().is_empty() && d.light.trim().is_empty() {
@@ -130,6 +136,9 @@ impl TryFrom<Family> for Plan {
                                 }
                                 add(Record::Dtz)?;
                                 c.colors = Some(d);
+                            }
+                            if !c.slices.is_empty() {
+                                c.wdl.get_or_insert(i);
                             }
                         }
                     }
@@ -139,7 +148,7 @@ impl TryFrom<Family> for Plan {
                         ));
                     }
                 }
-                if c.wdl.is_none() || (c.colors.is_some() && c.slices.is_none()) {
+                if c.wdl.is_none() || (c.colors.is_some() && c.slices.is_empty()) {
                     return Err(format!("{name} DTZ needs WDL in this tier or earlier"));
                 }
             }

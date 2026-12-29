@@ -2,7 +2,7 @@
 use crate::{Result, tiers::NAMES, workspace_root};
 
 use shakmaty::{CastlingMode, Chess, Color, Piece, Role::Pawn, Setup, Square};
-use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
+use std::{fmt::Write, fs, path::Path};
 use tablebase_probe::{Tablebase, format, material::Material};
 
 mod frontier;
@@ -60,10 +60,11 @@ fn trial(rng: &mut fastrand::Rng, pieces: &[Piece]) -> Option<Chess> {
     setup.position(CastlingMode::Standard).ok()
 }
 
-fn estimate<const N: usize>(tb: &Tablebase, layers: &BTreeMap<usize, usize>) -> Coverage {
+fn estimate<const N: usize>(tiers: &[Tablebase]) -> Coverage {
     let mut result = Coverage::default();
     for m in Material::<N>::classes() {
-        let loaded = tb.has_dtz(m.key()).is_some(); // includes WDL-only tables
+        let first = tiers.iter().position(|tb| tb.has_dtz(m.key()).is_some());
+        let loaded = first.is_some();
         let mut pieces = m.with_kings();
         pieces.rotate_left(2);
         let mut rng = fastrand::Rng::with_seed(m.key() as u64);
@@ -71,23 +72,29 @@ fn estimate<const N: usize>(tb: &Tablebase, layers: &BTreeMap<usize, usize>) -> 
         const BASE: u32 = 4096;
         let samples = if N == 4 && loaded { 65_536 } else { BASE };
         let mut valid = 0;
-        let mut known = 0u32;
+        let mut known = [0u32; 3];
         for i in 0..samples {
             if let Some(pos) = trial(&mut rng, &pieces) {
                 valid += u32::from(i < BASE);
                 // Smaller classes are complete. Six-man slices can return
                 // Unknown even on a pawn placement present in the archive.
-                if loaded && (N < 4 || tb.probe_wdl(&pos).is_ok()) {
-                    known += 1;
+                if let Some(first) = first {
+                    for (i, tb) in tiers.iter().enumerate().skip(first) {
+                        if N < 4 || tb.probe_wdl(&pos).is_ok() {
+                            known[i] += 1;
+                            break;
+                        }
+                    }
                 }
             }
         }
         let weight = placements(m) as f64;
         result.total += weight * f64::from(valid) / f64::from(BASE);
-        // A record occurs once. Rules need no record and belong to the base.
-        let first = layers.get(&m.key()).copied().unwrap_or_default();
-        for count in &mut result.covered[first..] {
-            *count += weight * f64::from(known) / f64::from(samples);
+        // Later layers can add coverage to a class already present.
+        let mut cumulative = 0;
+        for (count, extra) in result.covered.iter_mut().zip(known) {
+            cumulative += extra;
+            *count += weight * f64::from(cumulative) / f64::from(samples);
         }
     }
     result
@@ -184,19 +191,16 @@ pub fn run(args: &[String], default: &Path) -> Result<()> {
         }
         _ => return Err(HELP.into()),
     };
-    let tb = Tablebase::load(path)?;
-    let mut layers = BTreeMap::new();
-    for (i, stream) in tb.streams().enumerate() {
-        for record in format::records(stream) {
-            layers.entry(record?.key).or_insert(i);
-        }
-    }
-    let n = tb.streams().count();
+    let tiers = format::files(path)
+        .into_iter()
+        .map(Tablebase::load)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let n = tiers.len();
     let data = [
-        estimate::<1>(&tb, &layers),
-        estimate::<2>(&tb, &layers),
-        estimate::<3>(&tb, &layers),
-        estimate::<4>(&tb, &layers),
+        estimate::<1>(&tiers),
+        estimate::<2>(&tiers),
+        estimate::<3>(&tiers),
+        estimate::<4>(&tiers),
     ];
     for (i, c) in data.iter().enumerate() {
         print!("{}-man ≈ {} total", i + 3, compact(c.total));
@@ -264,8 +268,8 @@ mod tests {
     #[test]
     fn three_man_archive_includes_rules_and_no_larger_classes() {
         let tb = Tablebase::from_sliders(&[0; tablebase_probe::BYTES], None);
-        let three = estimate::<1>(&tb, &BTreeMap::new());
-        let four = estimate::<2>(&tb, &BTreeMap::new());
+        let three = estimate::<1>(std::slice::from_ref(&tb));
+        let four = estimate::<2>(std::slice::from_ref(&tb));
         assert!(three.total > 0.);
         assert_eq!(three.covered, [three.total; 3]);
         assert_eq!(four.covered, [0.; 3]);

@@ -87,7 +87,14 @@ pub fn archive_hash(path: &Path) -> Result<String> {
 pub fn payloads(tb: &Tablebase) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     tb.visit_payloads(|name, wdl, dtz| {
-        map.insert(format!("w:{name}"), blake3::hash(wdl).to_hex().to_string());
+        // A class can gain another WDL record in a later tier. Include
+        // every layer so a change to an earlier group cannot be hidden.
+        let key = format!("w:{name}");
+        let mut hash = blake3::Hasher::new();
+        if let Some(previous) = map.get(&key) {
+            hash.update(String::as_bytes(previous));
+        }
+        map.insert(key, hash.update(wdl).finalize().to_hex().to_string());
         if let Some(d) = dtz {
             map.insert(format!("d:{name}"), blake3::hash(d).to_hex().to_string());
         }

@@ -207,23 +207,36 @@ impl Target {
             // Compare all positions including the unknowns. The encoder
             // checks each decoded packet against the fresh solve.
             let expected = self.build(tb, Codec::Auto)?;
-            let mut rest = expected.as_slice();
-            for stream in tb.streams() {
-                for r in format::records(stream) {
-                    let r = r?;
-                    if r.key == self.key() {
-                        rest = rest.strip_prefix(&stream[r.whole]).ok_or_else(|| {
-                            io::Error::other(format!(
-                                "{} differs from regenerated records",
-                                self.name()
-                            ))
-                        })?;
+            // Repacking may split one class across tiers. Compare the
+            // exact encoded bytes of each placement, independent of order.
+            type Segments<'a> = std::collections::BTreeMap<(bool, [shakmaty::Square; 2]), &'a [u8]>;
+            fn segments<'a>(
+                key: usize,
+                streams: impl Iterator<Item = &'a [u8]>,
+            ) -> io::Result<Segments<'a>> {
+                let mut parts = std::collections::BTreeMap::new();
+                for stream in streams {
+                    for r in format::records(stream) {
+                        let r = r?;
+                        if r.key == key {
+                            let dtz = r.kind == format::Kind::Distances;
+                            for (pair, bytes) in
+                                tablebase_probe::compression::slices::segments(&stream[r.payload])
+                            {
+                                if parts.insert((dtz, pair), bytes).is_some() {
+                                    return Err(io::Error::other("duplicate pawn placement"));
+                                }
+                            }
+                        }
                     }
                 }
+                Ok(parts)
             }
-            if !rest.is_empty() {
+            if segments(self.key(), std::iter::once(expected.as_slice()))?
+                != segments(self.key(), tb.streams())?
+            {
                 return Err(io::Error::other(format!(
-                    "{} missing regenerated records",
+                    "{} differs from regenerated records",
                     self.name()
                 )));
             }

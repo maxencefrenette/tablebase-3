@@ -15,21 +15,36 @@ fn read(r: &solve::Row, w: usize, bit: u64) -> Wdl {
         Wdl::Draw
     }
 }
-fn row(fixed: Fixed, pos: &Chess) -> (usize, u64) {
+fn row<const N: usize>(fixed: Fixed<N>, pos: &Chess) -> (usize, u64) {
     let b = pos.board();
-    let extra = (b.occupied() ^ b.kings())
-        & !Bitboard::from_square(fixed.squares[0])
-        & !Bitboard::from_square(fixed.squares[1]);
-    let [a, bp] =
-        [White, Black].map(|c| (extra & b.by_color(c)).single_square().unwrap().to_usize());
+    let mut extra = b.occupied() ^ b.kings();
+    for p in fixed.squares {
+        extra.discard(p);
+    }
+    let mut index = 0;
+    for side in [White, Black] {
+        if let Some(sq) = (extra & b.by_color(side)).single_square() {
+            index = index * 64 + sq.to_usize();
+        }
+    }
     (
-        a * 4096 + bp * 64 + b.king_of(White).unwrap().to_usize(),
+        index * 64 + b.king_of(White).unwrap().to_usize(),
         1 << b.king_of(Black).unwrap().to_usize(),
     )
 }
 
-pub(super) fn sample(tb: &Tablebase, fixed: Fixed, prior: &Map, data: &Slice, boundary: &Boundary) {
-    let mut rng = fastrand::Rng::with_seed(0x369c1b00 + codec::id(fixed.squares) as u64);
+pub(super) fn sample<const N: usize>(
+    tb: &Tablebase,
+    fixed: Fixed<N>,
+    prior: &Map<N>,
+    data: &Slice,
+    boundary: &Boundary,
+) {
+    let seed = fixed
+        .squares
+        .iter()
+        .fold(0u64, |k, s| k * 64 + s.to_usize() as u64);
+    let mut rng = fastrand::Rng::with_seed(0x369c1b00 + seed);
     let queen = fixed.pieces.iter().position(|p| p.role == Queen);
     for (s, turn) in [White, Black].into_iter().enumerate() {
         for line in &data[s] {
@@ -43,22 +58,15 @@ pub(super) fn sample(tb: &Tablebase, fixed: Fixed, prior: &Map, data: &Slice, bo
                 assert_eq!(v.win & v.loss | (v.win | v.loss) & !line.valid, 0)
             }
         }
-        for _ in 0..4096 {
-            let i = rng.usize(..solve::ROWS);
-            let [a, b, wk] = solve::squares(i);
+        for _ in 0..solve::rows::<N>() / 64 {
+            let i = rng.usize(..solve::rows::<N>());
             let bk = Square::new(rng.u32(..64));
             let bit = 1 << bk.to_usize();
             let mut setup = Setup::empty();
             setup.turn = turn;
             setup.board = fixed.board();
-            for (sq, piece) in [
-                (a, fixed.mobile[0].of(White)),
-                (b, fixed.mobile[1].of(Black)),
-                (wk, King.of(White)),
-                (bk, King.of(Black)),
-            ] {
-                setup.board.set_piece_at(sq, piece);
-            }
+            fixed.place(&mut setup.board, i);
+            setup.board.set_piece_at(bk, King.of(Black));
             if setup.board.occupied().count() != 6 {
                 continue;
             }
@@ -79,7 +87,11 @@ pub(super) fn sample(tb: &Tablebase, fixed: Fixed, prior: &Map, data: &Slice, bo
             if queen.is_none() {
                 for &mv in moves.iter().filter(|m| m.is_promotion() && !m.is_capture()) {
                     let mut pair = fixed.squares;
-                    pair[usize::from(mv.from() != Some(pair[0]))] = mv.to();
+                    pair[fixed
+                        .squares
+                        .iter()
+                        .position(|&sq| Some(sq) == mv.from())
+                        .unwrap()] = mv.to();
                     let bound = read(&prior[&pair][1 - s][i], s, bit);
                     if bound == Wdl::Loss {
                         continue;
@@ -123,7 +135,11 @@ pub(super) fn sample(tb: &Tablebase, fixed: Fixed, prior: &Map, data: &Slice, bo
                         tb.probe_wdl(&child).unwrap()
                     } else if mv.role() == Pawn {
                         let mut pair = fixed.squares;
-                        let j = usize::from(mv.from() != Some(pair[0]));
+                        let j = fixed
+                            .squares
+                            .iter()
+                            .position(|&sq| Some(sq) == mv.from())
+                            .unwrap();
                         pair[j] = mv.to();
                         if let Some(next) = prior.get(&pair) {
                             rules::with_ep(&child, |c| {

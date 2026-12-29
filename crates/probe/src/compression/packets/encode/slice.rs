@@ -85,10 +85,18 @@ fn tokenize(
 /// Encode one pair of pawn squares. Each group of 64 rows is indexed by
 /// the two mobile pieces, then side to move. Illegal squares are don't-cares.
 pub fn encode(rows: impl Fn(usize) -> [Row; 64]) -> io::Result<Staged> {
+    encode_packets(COUNT, rows)
+}
+
+pub(crate) fn encode_packets(
+    count: usize,
+    rows: impl Fn(usize) -> [Row; 64],
+) -> io::Result<Staged> {
+    debug_assert!(count.is_multiple_of(BLOCK));
     let mut sample = Histogram::new(MODELS);
     let mut block = Tokens::default();
     let mut scratch = Tokens::default();
-    for i in (0..COUNT).step_by(13) {
+    for i in (0..count).step_by(13) {
         block.0.clear();
         let mut planes = masks(&rows(i), true);
         tokenize(&mut block, &mut scratch, planes, None);
@@ -105,7 +113,7 @@ pub fn encode(rows: impl Fn(usize) -> [Row; 64]) -> io::Result<Staged> {
     let mut prices = Prices::learn(sample);
     for _ in 0..3 {
         let mut sample = Histogram::new(MODELS);
-        for i in (0..COUNT).step_by(5) {
+        for i in (0..count).step_by(5) {
             block.0.clear();
             tokenize(
                 &mut block,
@@ -119,8 +127,8 @@ pub fn encode(rows: impl Fn(usize) -> [Row; 64]) -> io::Result<Staged> {
     }
     let mut freq = Histogram::new(MODELS);
     let mut tokens = Tokens::default();
-    let mut packets = Vec::with_capacity(COUNT);
-    for i in 0..COUNT {
+    let mut packets = Vec::with_capacity(count);
+    for i in 0..count {
         let input = rows(i);
         let start = tokens.0.len();
         let (mut tag, cost) = tokenize(
@@ -154,7 +162,7 @@ pub fn encode(rows: impl Fn(usize) -> [Row; 64]) -> io::Result<Staged> {
     // model encoding below independently checks the same token sequence.
     let local = Codebook::new(&freq)?;
     let bytes = local.write(&data, true)?;
-    super::super::slices::Slice::load(&bytes)?.verify(&bytes, rows)?;
+    super::super::slices::Slice::load(&bytes, count)?.verify(&bytes, rows)?;
     Ok(data)
 }
 

@@ -30,7 +30,9 @@ pub(super) const RECOVER: u8 = 128;
 // transposition and omitted captures.
 pub(super) const BLOCK: usize = 16;
 const STRIDE: usize = 4 + 2 * BLOCK;
-const PACKETS: usize = COUNT / BLOCK * STRIDE + 4;
+const fn directory_bytes(count: usize) -> usize {
+    count / BLOCK * STRIDE + 4
+}
 pub(super) const SHAPES: [u8; 15] = [0, 1, 2, 4, 6, 8, 10, 16, 18, 24, 26, 32, 34, 40, 42];
 
 #[cfg(feature = "encode")]
@@ -45,9 +47,9 @@ pub(super) fn entry(tag: u8, len: usize) -> io::Result<[u8; 2]> {
     Ok(((len << 6 | shape | ((tag as usize >> 2) & 48)) as u16).to_le_bytes())
 }
 
-fn packet(data: &[u8], dir: usize, i: usize) -> Option<(u8, &[u8])> {
+fn packet(data: &[u8], dir: usize, count: usize, i: usize) -> Option<(u8, &[u8])> {
     let base = dir + i / BLOCK * STRIDE;
-    let mut start = dir + PACKETS + word(data, base)?;
+    let mut start = dir + directory_bytes(count) + word(data, base)?;
     let block = data.get(base + 4..base + STRIDE)?.as_chunks::<2>().0;
     for &len in &block[..i % BLOCK] {
         start += (u16::from_le_bytes(len) >> 6) as usize
@@ -158,23 +160,25 @@ impl Decoded {
 
 pub(super) struct Slice {
     models: Models,
+    count: usize,
 }
 
 impl Slice {
-    pub fn load(data: &[u8]) -> io::Result<Self> {
+    pub fn load(data: &[u8], count: usize) -> io::Result<Self> {
         let directory = 4 + word(data, 0).ok_or_else(invalid)?;
         let header = data.get(4..directory).ok_or_else(invalid)?;
         let frequencies = zstd::bulk::decompress(header, MODELS * 512)?;
-        let count = frequencies.len() / 512;
-        if !matches!(count, LEGACY_MODELS | MODELS) {
+        let contexts = frequencies.len() / 512;
+        if !matches!(contexts, LEGACY_MODELS | MODELS) {
             return Err(invalid());
         }
-        let models = Models::load(&frequencies, count)?;
-        let size = word(data, directory + PACKETS - 4).ok_or_else(invalid)?;
-        if directory + PACKETS + size != data.len() {
+        let models = Models::load(&frequencies, contexts)?;
+        let end = directory + directory_bytes(count);
+        let size = word(data, end - 4).ok_or_else(invalid)?;
+        if end + size != data.len() {
             return Err(invalid());
         }
-        Ok(Self { models })
+        Ok(Self { models, count })
     }
     fn orientation(&self, tag: u8, d: &mut Decoder<'_>) -> u8 {
         if self.models.0.len() == MODELS {
@@ -191,7 +195,7 @@ impl Slice {
         let index = key as usize % COUNT;
         let wk = address as usize >> 6 & 63;
         let bk = address as usize & 63;
-        let (tag, bytes) = packet(data, 4 + word(data, 0)?, index)?;
+        let (tag, bytes) = packet(data, 4 + word(data, 0)?, self.count, index)?;
         let recover = tag & RECOVER != 0;
         // Constant packets have no rANS payload.
         if tag & 0b10_10_10 == 0 {
@@ -236,21 +240,30 @@ impl Slice {
 use crate::{Tablebase, material::Material, rules};
 use shakmaty::{Board, Color, Color::*, Role, Role::Pawn, Square};
 
-/// Two pawns plus one mobile piece on either side. Put both pawns on
-/// White's side, or the higher ranked piece there for opposing pawns.
+/// Two pawns select a directory entry. Further pawns and any officers
+/// select a king-pair packet. Colors are relative to the normalized board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Family {
-    pub mobile: [Role; 2],
-    pub opposed: bool,
+    pub mobile: [Option<Role>; 2],
+    pub white_pawns: usize,
 }
 
 impl Family {
     pub fn new(m: Material<4>) -> Option<Self> {
-        if m.pawns() != 2 {
-            return None;
-        }
         let [a, b, c, d] = m.pieces();
-        if c.color == d.color {
+        if m.pawns() >= 3 {
+            // Material puts the side with more pawns first. Require
+            // material on both sides, including in three-against-one.
+            if c.color == White && d.color == White {
+                return None;
+            }
+            return Some(Self {
+                mobile: [White, Black]
+                    .map(|side| (d.role != Pawn && d.color == side).then_some(d.role)),
+                white_pawns: if c.color == White { 3 } else { 2 },
+            });
+        }
+        if m.pawns() != 2 || c.color == d.color {
             return None;
         }
         let opposed = a.color != b.color;
@@ -260,44 +273,98 @@ impl Family {
         } else {
             [d.role, c.role]
         };
-        Some(Self { mobile, opposed })
+        Some(Self {
+            mobile: mobile.map(Some),
+            white_pawns: if opposed { 1 } else { 2 },
+        })
     }
+
+    pub fn pawn_count(self) -> usize {
+        2 + self.mobile.iter().filter(|p| p.is_none()).count()
+    }
+
+    /// Number of king-pair packets per directory entry, including turns.
+    /// Additional pawns use 48 squares. Two identical pawns use C(48, 2).
+    pub fn packets(self) -> usize {
+        match self.mobile {
+            [Some(_), Some(_)] => COUNT,
+            [None, None] if self.white_pawns == 3 => 48 * 48 * 2,
+            [None, None] => 48 * 47,
+            _ => 48 * 64 * 2,
+        }
+    }
+
+    #[cfg(feature = "encode")]
+    pub fn encode(self, rows: impl Fn(usize) -> [Row; 64]) -> io::Result<Staged> {
+        super::encode::slice::encode_packets(self.packets(), rows)
+    }
+
     fn normalize(
         self,
         board: &Board,
         extra: shakmaty::Bitboard,
     ) -> Option<([Square; 2], usize, shakmaty::Color)> {
-        let side = if self.opposed {
+        let side = if self.white_pawns == 1 {
             let white = (board.white() & extra).single_square()?;
-            if board.role_at(white)? == self.mobile[0] {
+            if board.role_at(white) == self.mobile[0] {
                 White
             } else {
                 Black
             }
-        } else if (board.pawns() & board.white()).any() {
+        } else if (board.pawns() & board.white()).count() == self.white_pawns {
             White
         } else {
             Black
         };
         let normalize = |s: Square| if side == White { s } else { s.flip_vertical() };
-        let pair = if self.opposed {
+        if self.white_pawns == 3 {
+            let mut pawns = (board.pawns() & board.by_color(side))
+                .into_iter()
+                .map(normalize);
+            let ([a, b, _], xor) = Self::triple([pawns.next()?, pawns.next()?, pawns.next()?]);
+            return Some(([a, b], xor, side));
+        }
+        let pair = if self.white_pawns == 1 {
             [side, !side]
                 .map(|c| normalize((board.by_color(c) & board.pawns()).single_square().unwrap()))
         } else {
-            [
-                normalize(board.pawns().first()?),
-                normalize(board.pawns().last()?),
-            ]
+            let pawns = board.pawns() & board.by_color(side);
+            [normalize(pawns.first()?), normalize(pawns.last()?)]
         };
         let (pair, xor) = self.canonical(pair);
+        if self.mobile == [None; 2] {
+            // In KPPvKPP either side could index the directory. Choose
+            // the lower canonical file pair, breaking ties in White's
+            // favor so pushes never change which side owns the group.
+            let black = board.pawns() & board.black();
+            let (other, mirror) =
+                self.canonical([black.first()?, black.last()?].map(Square::flip_vertical));
+            if other.map(Square::file) < pair.map(Square::file) {
+                return Some((other, mirror, Black));
+            }
+        }
         Some((pair, xor, side))
     }
-    pub fn pawns(self) -> [shakmaty::Piece; 2] {
-        [
-            Pawn.of(White),
-            Pawn.of(if self.opposed { Black } else { White }),
-        ]
+    pub fn pawn(self, i: usize) -> shakmaty::Piece {
+        Pawn.of(if i < self.white_pawns { White } else { Black })
     }
+
+    /// Choose the lexicographically smaller file triple, independently
+    /// of rank. With three pawns the two file lists can never tie. The
+    /// first two form the directory key and cannot change order on a push.
+    pub fn triple(mut pawns: [Square; 3]) -> ([Square; 3], usize) {
+        let order = |s: &Square| (s.file(), s.rank());
+        pawns.sort_unstable_by_key(order);
+        let [a, b, c] = pawns.map(|s| s.file() as usize);
+        if a + c > 7 || (a + c == 7 && b >= 4) {
+            let mut mirrored = pawns.map(Square::flip_horizontal);
+            mirrored.sort_unstable_by_key(order);
+            (mirrored, 7)
+        } else {
+            (pawns, 0)
+        }
+    }
+
     // File order first so the dependency graph stays within a file pair.
     // Return the canonical pawns and the XOR transform for kings and pieces.
     pub fn canonical(self, pair: [Square; 2]) -> ([Square; 2], usize) {
@@ -308,8 +375,8 @@ impl Family {
             if order([a, b]) < order(best.0) {
                 best = ([a, b], h)
             }
-            if !self.opposed || self.mobile[0] == self.mobile[1] {
-                let (swapped, xor) = if self.opposed {
+            if self.white_pawns != 1 || self.mobile[0] == self.mobile[1] {
+                let (swapped, xor) = if self.white_pawns == 1 {
                     ([b.flip_vertical(), a.flip_vertical()], h ^ 56)
                 } else {
                     ([b, a], h)
@@ -321,11 +388,27 @@ impl Family {
         }
         best
     }
+
+    /// Rank extra pawns on the 48 legal squares. Two pawns of the
+    /// same color form an unordered pair, otherwise White comes first.
+    pub fn pawn_index(self, extra: &[Square]) -> Option<usize> {
+        let rank = |s: Square| (8..56).contains(&s.to_usize()).then(|| s.to_usize() - 8);
+        match *extra {
+            [] => Some(0),
+            [a] => rank(a),
+            [a, b] if a != b && self.white_pawns == 3 => Some(rank(a)? * 48 + rank(b)?),
+            [a, b] if a != b => {
+                let (lo, hi) = (rank(a.min(b))?, rank(a.max(b))?);
+                Some(hi * (hi - 1) / 2 + lo)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Map a six-piece board to the same material and pawn squares as probing.
 pub fn placement(board: &Board) -> Option<(Material<4>, [Square; 2])> {
-    if board.occupied().count() != 6 || board.kings().count() != 2 || board.pawns().count() != 2 {
+    if board.occupied().count() != 6 || board.kings().count() != 2 {
         return None;
     }
     let mut squares = (board.occupied() ^ board.kings()).into_iter();
@@ -369,7 +452,7 @@ pub fn placement_count(data: &[u8]) -> io::Result<usize> {
 }
 
 #[cfg(feature = "encode")]
-pub fn pack(mut segments: Vec<([Square; 2], Vec<u8>)>) -> io::Result<Vec<u8>> {
+pub fn pack<B: AsRef<[u8]>>(mut segments: Vec<([Square; 2], B)>) -> io::Result<Vec<u8>> {
     segments.sort_unstable_by_key(|(p, _)| id(*p));
     let mut result = vec![0; DIRECTORY];
     let mut start = 0;
@@ -384,7 +467,7 @@ pub fn pack(mut segments: Vec<([Square; 2], Vec<u8>)>) -> io::Result<Vec<u8>> {
         for word in result[start..end].as_chunks_mut::<4>().0 {
             word.copy_from_slice(&offset)
         }
-        result.extend(bytes);
+        result.extend_from_slice(bytes.as_ref());
         start = end;
     }
     let end = u32::try_from(result.len())
@@ -400,11 +483,35 @@ fn files(index: usize) -> usize {
     ((index >> 6) & 7) * 8 + (index & 7)
 }
 
-/// Directly dispatch the 3 pawn splits and 4x4 possible officer pairs.
+/// Directly dispatch by pawn split and officer roles.
 pub(crate) fn material(b: &Board) -> Option<usize> {
+    use Role::*;
+    const ROLES: [Role; 4] = [Knight, Bishop, Rook, Queen];
+    static THREE: std::sync::LazyLock<[[usize; 4]; 3]> = std::sync::LazyLock::new(|| {
+        [(Black, White), (Black, Black), (White, Black)].map(|(third, color)| {
+            ROLES.map(|role| {
+                Material::new([
+                    Pawn.of(White),
+                    Pawn.of(White),
+                    Pawn.of(third),
+                    role.of(color),
+                ])
+                .key()
+            })
+        })
+    });
+    static FOUR: std::sync::LazyLock<[usize; 2]> = std::sync::LazyLock::new(|| {
+        [Black, White].map(|third| {
+            Material::new([
+                Pawn.of(White),
+                Pawn.of(White),
+                Pawn.of(third),
+                Pawn.of(Black),
+            ])
+            .key()
+        })
+    });
     static KEYS: std::sync::LazyLock<[[[usize; 4]; 4]; 3]> = std::sync::LazyLock::new(|| {
-        use Role::*;
-        const ROLES: [Role; 4] = [Knight, Bishop, Rook, Queen];
         std::array::from_fn(|pawns| {
             std::array::from_fn(|white| {
                 std::array::from_fn(|black| {
@@ -419,10 +526,29 @@ pub(crate) fn material(b: &Board) -> Option<usize> {
             })
         })
     });
-    if b.pawns().count() != 2 {
-        return None;
-    }
     let rest = b.occupied() ^ b.kings() ^ b.pawns();
+    match b.pawns().count() {
+        2 => (),
+        4 => {
+            return match (b.pawns() & b.white()).count() {
+                2 => Some(FOUR[0]),
+                1 | 3 => Some(FOUR[1]),
+                _ => None,
+            };
+        }
+        3 => {
+            let n = (b.pawns() & b.white()).count();
+            let major = if n >= 2 { White } else { Black };
+            let officer = b.piece_at(rest.single_square()?)?;
+            let split = match n {
+                1 | 2 => usize::from(officer.color != major),
+                0 | 3 if officer.color != major => 2,
+                _ => return None,
+            };
+            return Some(THREE[split][officer.role as usize - Knight as usize]);
+        }
+        _ => return None,
+    }
     let role = |c| {
         Some(b.role_at((rest & b.by_color(c)).single_square()?)? as usize - Role::Knight as usize)
     };
@@ -432,32 +558,49 @@ pub(crate) fn material(b: &Board) -> Option<usize> {
 pub(crate) struct Table {
     family: Family,
     material: usize,
-    models: Vec<Slice>,
+    // A file pair has a single codebook in a single layer, even when
+    // other file pairs for this class are added by a later tier.
+    pub wdl: Vec<std::ops::Range<usize>>,
+    models: Vec<(usize, Slice)>,
     by_files: [u8; 64],
     pub distances: Option<std::ops::Range<usize>>,
 }
 
 impl Table {
-    pub fn load(m: Material<4>, data: &[u8]) -> io::Result<Self> {
-        let family = Family::new(m).ok_or_else(invalid)?;
-        let mut models = Vec::new();
-        let mut by_files = [u8::MAX; 64];
+    pub fn load(m: Material<4>, range: std::ops::Range<usize>, data: &[u8]) -> io::Result<Self> {
+        let mut table = Self {
+            family: Family::new(m).ok_or_else(invalid)?,
+            material: m.key(),
+            wdl: Vec::new(),
+            models: Vec::new(),
+            by_files: [u8::MAX; 64],
+            distances: None,
+        };
+        table.extend(range, data)?;
+        Ok(table)
+    }
+
+    pub fn extend(&mut self, range: std::ops::Range<usize>, data: &[u8]) -> io::Result<()> {
+        let layer = self.wdl.len();
+        let count = self.family.packets();
+        let bytes = directory_bytes(count);
         let mut prev = DIRECTORY;
         for i in 0..=4096 {
             let offset = word(data, i * 4).ok_or_else(invalid)?;
             if offset != prev {
-                if i == 0 || offset > data.len() || offset < prev + 4 + PACKETS {
+                if i == 0 || offset > data.len() || offset < prev + 4 + bytes {
                     return Err(invalid());
                 }
                 let n = word(data, prev).ok_or_else(invalid)?;
                 let j = files(i - 1);
-                if by_files[j] == u8::MAX {
-                    by_files[j] = models.len() as u8;
-                    models.push(Slice::load(&data[prev..offset])?);
-                } else if n != 0 {
+                if self.by_files[j] == u8::MAX {
+                    self.by_files[j] = self.models.len() as u8;
+                    self.models
+                        .push((layer, Slice::load(&data[prev..offset], count)?));
+                } else if n != 0 || self.models[self.by_files[j] as usize].0 != layer {
                     return Err(invalid());
                 }
-                let end = prev + 4 + n + PACKETS;
+                let end = prev + 4 + n + bytes;
                 if end > offset || end + word(data, end - 4).ok_or_else(invalid)? != offset {
                     return Err(invalid());
                 }
@@ -467,13 +610,8 @@ impl Table {
         if prev != data.len() || prev == DIRECTORY {
             return Err(invalid());
         }
-        Ok(Self {
-            family,
-            material: m.key(),
-            models,
-            by_files,
-            distances: None,
-        })
+        self.wdl.push(range);
+        Ok(())
     }
 
     pub fn load_distances(&mut self, range: std::ops::Range<usize>, data: &[u8]) -> io::Result<()> {
@@ -510,7 +648,7 @@ impl Table {
     }
 
     pub fn distance(&self, cache: &Cache, data: &[u8], board: &Board, turn: Color) -> Option<u8> {
-        let (data, address) = self.locate(data, board, turn)?;
+        let (data, address) = self.locate(board, turn, |_| Some(data))?;
         let i = swap_mobile((address >> 12) as usize % COUNT);
         let group = i / 4;
         let (&mask, frame) = data
@@ -536,10 +674,16 @@ impl Table {
         )
     }
 
-    fn locate<'a>(&self, data: &'a [u8], board: &Board, turn: Color) -> Option<(&'a [u8], u64)> {
+    fn locate<'a>(
+        &self,
+        board: &Board,
+        turn: Color,
+        payload: impl FnOnce(usize) -> Option<&'a [u8]>,
+    ) -> Option<(&'a [u8], u64)> {
         let extra = board.occupied() ^ board.kings() ^ board.pawns();
         let (pair, xor, mut side) = self.family.normalize(board, extra)?;
         let key = id(pair);
+        let data = payload(files(key))?;
         let start = word(data, key * 4)?;
         let end = word(data, key * 4 + 4)?;
         if end == start {
@@ -550,14 +694,27 @@ impl Table {
         if xor & 56 != 0 {
             side = !side
         }
-        let [a, b] = [side, !side].map(|c| {
-            (board.by_color(c) & extra)
-                .single_square()
-                .unwrap()
-                .to_usize()
-                ^ flip
-        });
-        let packet = 2 * (a * 64 + b) + usize::from(turn != side);
+        let other = board.by_color(!side) & board.pawns();
+        let normalize = |sq: Square| Square::new((sq.to_usize() ^ flip) as u32);
+        let pair = if self.family.mobile.iter().all(Option::is_some) {
+            let a = normalize((board.by_color(side) & extra).single_square()?);
+            let b = normalize((board.by_color(!side) & extra).single_square()?);
+            a.to_usize() * 64 + b.to_usize()
+        } else {
+            let third = if self.family.white_pawns == 3 {
+                let [a, b] = pair.map(normalize);
+                normalize(((board.by_color(side) & board.pawns()) ^ a ^ b).single_square()?)
+            } else {
+                normalize(other.first()?)
+            };
+            if self.family.mobile == [None, None] {
+                self.family.pawn_index(&[third, normalize(other.last()?)])?
+            } else {
+                self.family.pawn_index(&[third])? * 64
+                    + normalize(extra.single_square()?).to_usize()
+            }
+        };
+        let packet = 2 * pair + usize::from(turn != side);
         let wk = board.king_of(side)?.to_usize() ^ flip;
         let bk = board.king_of(!side)?.to_usize() ^ flip;
         // The ordinary memo uses 32 address bits. Put the high five
@@ -568,13 +725,16 @@ impl Table {
         Some((data, address))
     }
 
-    pub fn lookup(&self, tb: &Tablebase, data: &[u8], board: &Board, turn: Color) -> Option<Wdl> {
-        let (data, address) = self.locate(data, board, turn)?;
+    pub fn lookup(&self, tb: &Tablebase, board: &Board, turn: Color) -> Option<Wdl> {
+        let (data, address) = self.locate(board, turn, |f| {
+            let (layer, _) = self.models.get(self.by_files[f] as usize)?;
+            Some(tb.bytes(&self.wdl[*layer]))
+        })?;
         let key = (address >> 25) as usize & 4095;
         tb.wdl
             .lookup((address >> 32) as usize, address as u32 as usize, || {
                 let value = (|| {
-                    let model = &self.models[self.by_files[files(key)] as usize];
+                    let (_, model) = &self.models[self.by_files[files(key)] as usize];
                     let (value, recover) = model.lookup(&tb.slice_cache, data, address)?;
                     if !recover || value == Some(Wdl::Win) {
                         return value;
@@ -608,8 +768,8 @@ impl Slice {
     /// when one of the masks is represented by a constant.
     pub fn verify(&self, data: &[u8], rows: impl Fn(usize) -> [Row; 64]) -> io::Result<()> {
         let directory = 4 + word(data, 0).ok_or_else(invalid)?;
-        for i in 0..COUNT {
-            let (tag, bytes) = packet(data, directory, i).ok_or_else(invalid)?;
+        for i in 0..self.count {
+            let (tag, bytes) = packet(data, directory, self.count, i).ok_or_else(invalid)?;
             let mut decoder = Decoder::new(bytes, &self.models);
             let orientation = decoder.as_mut().map_or(0, |d| self.orientation(tag, d));
             let mut sets = [[0; 64]; 3];
@@ -684,11 +844,14 @@ mod tests {
             LEGACY_MODELS,
         )
         .unwrap();
-        let model = Slice { models };
+        let model = Slice {
+            models,
+            count: COUNT,
+        };
         // Eight empty rows, then 56 full rows. In the old transposed
         // layout the black king picks the row for every plane.
         let stream = [0x40, 0x0c, 0, 0xc0, 5];
-        let mut data = vec![0; 4 + PACKETS];
+        let mut data = vec![0; 4 + directory_bytes(COUNT)];
         let tag = MIXED | TRANSPOSED;
         data[8..10].copy_from_slice(&entry(tag, stream.len()).unwrap());
         data.extend(stream);
@@ -758,6 +921,26 @@ mod tests {
         let mut records = base.records().to_vec();
         records.extend(format::record(m.key(), format::Kind::Slices, &data));
         let tb = Tablebase::from_records(records.clone()).unwrap();
+        // A second tier contributes only its own file pair. Both the
+        // earlier and later records must still resolve after loading it.
+        let extra = pack(vec![([A4, C6], encoder.write(&layer, true).unwrap())]).unwrap();
+        let mut extended = records.clone();
+        extended.extend(format::record(m.key(), format::Kind::Slices, &extra));
+        let both = Tablebase::from_records(extended.clone()).unwrap();
+        for (file, earlier) in [("1p6", true), ("2p5", false)] {
+            let fen = format!("3r4/5k2/{file}/8/P7/4K3/2R5/8 w - - 0 1");
+            let pos: Chess = fen
+                .parse::<Fen>()
+                .unwrap()
+                .into_position(CastlingMode::Standard)
+                .unwrap();
+            assert_eq!(tb.probe_wdl(&pos).ok(), earlier.then_some(Wdl::Win));
+            assert_eq!(both.probe_wdl(&pos), Ok(Wdl::Win));
+        }
+        let overlap = pack(vec![([A3, C5], encoder.write(&layer, true).unwrap())]).unwrap();
+        extended.extend(format::record(m.key(), format::Kind::Slices, &overlap));
+        assert!(Tablebase::from_records(extended).is_err());
+
         let frames = encode_distances(|i| {
             if i == packet_index + 128 {
                 return Some([5; 4096]);
@@ -868,6 +1051,99 @@ mod tests {
     }
 
     #[test]
+    fn pawn_combinations_are_dense_and_order_independent() {
+        let f = Family {
+            mobile: [None; 2],
+            white_pawns: 2,
+        };
+        let pawn_index = |extra: &[Square]| f.pawn_index(extra);
+        let mut seen = [false; 48 * 47 / 2];
+        for a in (8..56).map(Square::new) {
+            assert_eq!(pawn_index(&[a]), Some(a.to_usize() - 8));
+            assert_eq!(pawn_index(&[a, a]), None);
+            for b in (8..(a as u32)).map(Square::new) {
+                let i = pawn_index(&[a, b]).unwrap();
+                assert_eq!(pawn_index(&[b, a]), Some(i));
+                assert!(!std::mem::replace(&mut seen[i], true));
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+        assert_eq!(pawn_index(&[Square::A1]), None);
+        assert_eq!(pawn_index(&[Square::B3, Square::H8]), None);
+    }
+
+    #[test]
+    fn extra_pawns_share_the_packet_axes_across_symmetries() {
+        use crate::{BYTES, format};
+        use shakmaty::{CastlingMode, Chess, Role::*, Setup, Square::*};
+
+        // Record one answer for each allocation of the two packet axes.
+        let mut records = Tablebase::from_sliders(&[0; BYTES], None)
+            .records()
+            .to_vec();
+        let cases = [
+            (Black, Rook.of(Black)),
+            (Black, Rook.of(White)),
+            (Black, Pawn.of(Black)),
+            (White, Rook.of(Black)),
+            (White, Pawn.of(Black)),
+        ]
+        .map(|(c, d)| [Pawn.of(White), Pawn.of(White), Pawn.of(c), d]);
+        for pieces in cases {
+            let family = Family::new(Material::new(pieces)).unwrap();
+            let index = if family.pawn_count() == 4 {
+                2 * family.pawn_index(&[C6, D6]).unwrap()
+            } else {
+                2 * (family.pawn_index(&[C6]).unwrap() * 64 + D6.to_usize())
+            };
+            let layer = family
+                .encode(|i| {
+                    let mut rows = [Row {
+                        valid: !0,
+                        ..Row::default()
+                    }; 64];
+                    if i == index {
+                        rows[E3.to_usize()].win = 1 << F7.to_usize();
+                    }
+                    rows
+                })
+                .unwrap();
+            let model = Codebook::train(std::iter::once(&layer)).unwrap();
+            let payload = pack(vec![([A4, B4], model.write(&layer, true).unwrap())]).unwrap();
+            records.extend(format::record(
+                Material::new(pieces).key(),
+                format::Kind::Slices,
+                &payload,
+            ));
+        }
+        let tb = Tablebase::from_records(records).unwrap();
+        for pieces in cases {
+            for mask in [0, 7, 56, 63] {
+                let mut setup = Setup::empty();
+                setup.turn = if mask & 56 == 0 { White } else { Black };
+                for (sq, mut p) in [A4, B4, C6, D6, E3, F7]
+                    .into_iter()
+                    .zip(pieces.into_iter().chain([King.of(White), King.of(Black)]))
+                {
+                    if setup.turn == Black {
+                        p.color = !p.color;
+                    }
+                    setup.board.set_piece_at(Square::new(sq as u32 ^ mask), p);
+                }
+                assert_eq!(
+                    placement(&setup.board),
+                    Some((Material::new(pieces), [A4, B4]))
+                );
+                let pos: Chess = setup.clone().position(CastlingMode::Standard).unwrap();
+                assert_eq!(tb.probe_wdl(&pos), Ok(Wdl::Win));
+                setup.turn = !setup.turn;
+                let other: Chess = setup.position(CastlingMode::Standard).unwrap();
+                assert!(tb.probe_wdl(&other).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn every_directory_shape_and_offset() {
         let mut dir = vec![];
         let mut stream = vec![];
@@ -884,10 +1160,10 @@ mod tests {
             expected.push((tag, start..start + len));
         }
         dir.extend_from_slice(&(stream.len() as u32).to_le_bytes());
-        assert_eq!(dir.len(), PACKETS);
+        assert_eq!(dir.len(), directory_bytes(COUNT));
         dir.extend(&stream);
         for (i, (tag, range)) in expected.into_iter().enumerate() {
-            assert_eq!(packet(&dir, 0, i).unwrap(), (tag, &stream[range]));
+            assert_eq!(packet(&dir, 0, COUNT, i).unwrap(), (tag, &stream[range]));
         }
         assert!(entry(0, 1024).is_err());
         assert!(entry(3, 0).is_err());
@@ -943,7 +1219,7 @@ mod tests {
             .unwrap()
             .write(&layer, true)
             .unwrap();
-        let model = Slice::load(&data).unwrap();
+        let model = Slice::load(&data, COUNT).unwrap();
         let cache = Cache::default();
         for packet in [0, 1, 0] {
             let rows = input(packet);

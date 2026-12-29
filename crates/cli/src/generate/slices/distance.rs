@@ -3,7 +3,7 @@
 //! reset the clock and need only the child's WDL. Bishop color cannot
 //! change until a capture, so each color can be budgeted independently.
 
-use super::{Slice, codec, solve::ROWS};
+use super::{Slice, codec, solve::rows};
 
 use std::io;
 
@@ -16,7 +16,7 @@ impl Distances {
     pub fn new(dark: bool) -> Self {
         Self {
             dark,
-            plies: vec![0; 64 * ROWS],
+            plies: vec![0; 64 * rows::<2>()],
         }
     }
 

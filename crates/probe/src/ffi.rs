@@ -217,15 +217,16 @@ pub extern "C" fn tb3_probe_wdl(
     if count > tb.max_pieces() {
         return i32::MAX;
     }
-    // Optimized six-piece records have two pawns and one mobile piece
-    // (apart from the king) on each side. Reject unsupported material
-    // before constructing a board.
+    // Reject unsupported six-piece material before constructing a board.
     if count == 6 && tb.sparse.is_empty() {
         let mobile = !(pawn | king);
-        if pawn.count_ones() != 2
-            || !(white & mobile).is_power_of_two()
-            || !(black & mobile).is_power_of_two()
-        {
+        let n = pawn.count_ones();
+        let supported = match n {
+            2 => (white & mobile).is_power_of_two() && (black & mobile).is_power_of_two(),
+            3 | 4 => !white.is_power_of_two() && !black.is_power_of_two(),
+            _ => false,
+        };
+        if !supported || tb.slice_pawn_counts & (1 << n) == 0 {
             return i32::MAX;
         }
     }
